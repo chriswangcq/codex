@@ -69,16 +69,51 @@ pub enum SandboxErr {
     /// Command was killed by a signal
     #[error("command was killed by a signal")]
     Signal(i32),
+}
 
-    /// Error from linux landlock
-    #[error("Landlock was not able to fully enforce all sandbox rules")]
-    LandlockRestrict,
+/// Which audio input, if any, the provider's validation error identifies.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioInputErrorKind {
+    /// An invalid individual recording, including its encoded size.
+    Recording,
+    /// An individual recording exceeds the duration limit.
+    RecordingTooLong,
+    /// Only the combined decoded size is known to exceed the limit.
+    CombinedTooLarge,
+    /// The provider reported a size limit without identifying its scope.
+    UnknownSizeLimit,
+}
+
+/// Which customer-configured spend limit prevented inference.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SpendLimitScope {
+    ApiKey,
+    Project,
+    Organization,
+}
+
+/// A producer-supplied reason retained for diagnostics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CodexErrorSubreason {
+    ModelNotInAccessibleCatalog,
+    UnsupportedValue,
+    RouteRateLimitExceeded,
+    RequestAuthorizationDenied,
 }
 
 pub struct CodexErr {
     details: CodexErrorDetails,
+    subreason: Option<CodexErrorSubreason>,
     retry_after: Option<RetryAfter>,
     agent_context: Option<AgentErrorContext>,
+}
+
+enum RetryPolicy {
+    Never,
+    ServerDirected,
+    Backoff,
+    FallBackToHttp,
 }
 
 /// A terminal response that stopped before the model finished, with any reported usage.
@@ -114,6 +149,9 @@ pub enum CodexErrorDetails {
     /// The Session loop treats this as a transient error and will automatically retry the turn.
     #[error("stream disconnected before completion: {0}")]
     Stream(String),
+    /// The peer's WebSocket message size limit requires sending this request over HTTP.
+    #[error("websocket request exceeds the peer's message size limit")]
+    WebsocketMessageTooLarge,
     /// A response stopped by the content filter. Sampling retries need developer guidance.
     #[error(
         "stream disconnected before completion: Incomplete response returned, reason: content_filter"
@@ -154,6 +192,9 @@ pub enum CodexErrorDetails {
     /// The provider denied the access program required for this request.
     #[error("{0}")]
     AccessProgramNotEnabled(ProviderRejection),
+    /// The current sign-in cannot authorize the requested access program.
+    #[error("{0}")]
+    StrongSessionRequired(ProviderRejection),
     /// Unexpected HTTP status code.
     #[error("{0}")]
     UnexpectedStatus(UnexpectedResponseError),
@@ -163,8 +204,7 @@ pub enum CodexErrorDetails {
     #[error("{message}")]
     InvalidAudioInput {
         message: String,
-        /// True when the provider rejected an individual clip, independent of request size.
-        per_recording: bool,
+        kind: AudioInputErrorKind,
     },
     #[error("{message}")]
     ModelNotFound {
@@ -212,6 +252,17 @@ pub enum CodexErrorDetails {
     ConnectionFailed(ConnectionFailedError),
     #[error("Quota exceeded. Check your plan and billing details.")]
     QuotaExceeded,
+    #[error("Your API {} has reached its spend limit.", match .0 {
+        SpendLimitScope::ApiKey => "key",
+        SpendLimitScope::Project => "project",
+        SpendLimitScope::Organization => "organization",
+    })]
+    APISpendLimitExceeded(SpendLimitScope),
+    #[error("{message}")]
+    GatewaySpendLimitExceeded {
+        message: String,
+        rate_limits: Option<Box<RateLimitSnapshot>>,
+    },
     #[error(
         "To use Codex with your ChatGPT plan, upgrade to Plus: https://chatgpt.com/explore/plus."
     )]
@@ -227,8 +278,11 @@ pub enum CodexErrorDetails {
     /// Sandbox error
     #[error("sandbox error: {0}")]
     Sandbox(#[from] SandboxErr),
+    // Keep the published analytics category stable across the Rust variant rename.
+    #[strum_discriminants(serde(rename = "landlock_sandbox_executable_not_provided"))]
+    #[strum_discriminants(strum(serialize = "landlock_sandbox_executable_not_provided"))]
     #[error("codex-linux-sandbox was required but not provided")]
-    LandlockSandboxExecutableNotProvided,
+    LinuxSandboxExecutableNotProvided,
     #[error("unsupported operation: {0}")]
     UnsupportedOperation(String),
     #[error("{0}")]
@@ -238,6 +292,9 @@ pub enum CodexErrorDetails {
     GatewayLoginRequired(String),
     #[error("Fatal error: {0}")]
     Fatal(String),
+    /// The provider attempt ended. Retrying inference cannot settle its bill.
+    #[error("{0}")]
+    UsageAccountingFailed(String),
     // -----------------------------------------------------------------
     // Automatic conversions for common external error types
     // -----------------------------------------------------------------
@@ -245,12 +302,6 @@ pub enum CodexErrorDetails {
     Io(#[from] io::Error),
     #[error(transparent)]
     Json(#[from] serde_json::Error),
-    #[cfg(target_os = "linux")]
-    #[error(transparent)]
-    LandlockRuleset(#[from] landlock::RulesetError),
-    #[cfg(target_os = "linux")]
-    #[error(transparent)]
-    LandlockPathFd(#[from] landlock::PathFdError),
     #[error(transparent)]
     TokioJoin(#[from] JoinError),
     #[error("{0}")]
@@ -292,6 +343,7 @@ impl From<CodexErrorDetails> for CodexErr {
     fn from(details: CodexErrorDetails) -> Self {
         Self {
             details,
+            subreason: None,
             retry_after: None,
             agent_context: None,
         }
@@ -328,20 +380,6 @@ impl From<JoinError> for CodexErr {
     }
 }
 
-#[cfg(target_os = "linux")]
-impl From<landlock::RulesetError> for CodexErr {
-    fn from(error: landlock::RulesetError) -> Self {
-        CodexErrorDetails::from(error).into()
-    }
-}
-
-#[cfg(target_os = "linux")]
-impl From<landlock::PathFdError> for CodexErr {
-    fn from(error: landlock::PathFdError) -> Self {
-        CodexErrorDetails::from(error).into()
-    }
-}
-
 impl From<CancelErr> for CodexErrorDetails {
     fn from(_: CancelErr) -> Self {
         CodexErrorDetails::TurnAborted
@@ -357,6 +395,7 @@ macro_rules! codex_err_unit_constructors {
             #[allow(non_upper_case_globals)]
             pub const $variant: Self = Self {
                 details: CodexErrorDetails::$variant,
+                subreason: None,
                 retry_after: None,
                 agent_context: None,
             };
@@ -394,7 +433,7 @@ impl CodexErr {
         UsageNotIncluded,
         InternalServerError,
         InternalAgentDied,
-        LandlockSandboxExecutableNotProvided,
+        LinuxSandboxExecutableNotProvided,
     );
 
     codex_err_tuple_constructors!(
@@ -410,12 +449,9 @@ impl CodexErr {
         UnsupportedOperation(message: String),
         RefreshTokenFailed(error: RefreshTokenFailedError),
         Fatal(message: String),
+        UsageAccountingFailed(message: String),
         Io(error: io::Error),
         Json(error: serde_json::Error),
-        #[cfg(target_os = "linux")]
-        LandlockRuleset(error: landlock::RulesetError),
-        #[cfg(target_os = "linux")]
-        LandlockPathFd(error: landlock::PathFdError),
         TokioJoin(error: JoinError),
         EnvVar(error: EnvVarError),
     );
@@ -438,11 +474,36 @@ impl CodexErr {
         &self.details
     }
 
+    pub fn subreason(&self) -> Option<CodexErrorSubreason> {
+        self.subreason
+    }
+
+    pub fn with_subreason(mut self, subreason: Option<CodexErrorSubreason>) -> Self {
+        self.subreason = subreason;
+        self
+    }
+
+    /// Whether retrying this request requires switching from WebSocket to HTTP.
+    pub fn requires_http_fallback(&self) -> bool {
+        matches!(self.retry_policy(), RetryPolicy::FallBackToHttp)
+    }
+
     /// Returns the delay before the given retry attempt, or `None` for a terminal error.
     ///
     /// The first retry is attempt one. Retryable errors use server advice when available and
     /// otherwise use exponential backoff with jitter. Callers enforce their own retry budgets.
     pub fn retry_delay(&self, retry_count: u64) -> Option<Duration> {
+        match self.retry_policy() {
+            RetryPolicy::Never => None,
+            RetryPolicy::ServerDirected => self.server_retry_delay(),
+            RetryPolicy::Backoff | RetryPolicy::FallBackToHttp => Some(
+                self.server_retry_delay()
+                    .unwrap_or_else(|| backoff(retry_count)),
+            ),
+        }
+    }
+
+    fn retry_policy(&self) -> RetryPolicy {
         match self.details() {
             CodexErrorDetails::UnexpectedStatus(error)
                 if is_runtime_auth_denial(
@@ -451,15 +512,18 @@ impl CodexErr {
                     error.identity_error_code.as_deref(),
                 ) =>
             {
-                None
+                RetryPolicy::Never
             }
             CodexErrorDetails::TurnAborted
             | CodexErrorDetails::SessionBudgetExceeded
             | CodexErrorDetails::Interrupted
             | CodexErrorDetails::EnvVar(_)
             | CodexErrorDetails::Fatal(_)
+            | CodexErrorDetails::UsageAccountingFailed(_)
             | CodexErrorDetails::UsageNotIncluded
             | CodexErrorDetails::QuotaExceeded
+            | CodexErrorDetails::APISpendLimitExceeded(_)
+            | CodexErrorDetails::GatewaySpendLimitExceeded { .. }
             | CodexErrorDetails::InvalidImageRequest()
             | CodexErrorDetails::InvalidRequest(_)
             | CodexErrorDetails::InvalidAudioInput { .. }
@@ -473,7 +537,7 @@ impl CodexErr {
             | CodexErrorDetails::GatewayLoginRequired(_)
             | CodexErrorDetails::UnsupportedOperation(_)
             | CodexErrorDetails::Sandbox(_)
-            | CodexErrorDetails::LandlockSandboxExecutableNotProvided
+            | CodexErrorDetails::LinuxSandboxExecutableNotProvided
             | CodexErrorDetails::ContextWindowExceeded
             | CodexErrorDetails::ThreadNotFound(_)
             | CodexErrorDetails::AgentLimitReached { .. }
@@ -485,10 +549,12 @@ impl CodexErr {
             | CodexErrorDetails::BioPolicy { .. }
             | CodexErrorDetails::WorkspaceAccessDenied(_)
             | CodexErrorDetails::AccessProgramNotEnabled(_)
-            | CodexErrorDetails::MisalignmentPolicyViolation { .. } => None,
+            | CodexErrorDetails::StrongSessionRequired(_)
+            | CodexErrorDetails::MisalignmentPolicyViolation { .. } => RetryPolicy::Never,
             CodexErrorDetails::ServerOverloaded
             | CodexErrorDetails::PolicyCapacityUnavailable
-            | CodexErrorDetails::RetryLimit(_) => self.server_retry_delay(),
+            | CodexErrorDetails::RetryLimit(_) => RetryPolicy::ServerDirected,
+            CodexErrorDetails::WebsocketMessageTooLarge => RetryPolicy::FallBackToHttp,
             CodexErrorDetails::Stream(..)
             | CodexErrorDetails::ContentFilter
             | CodexErrorDetails::RateLimitExceeded(_)
@@ -501,12 +567,7 @@ impl CodexErr {
             | CodexErrorDetails::InternalAgentDied
             | CodexErrorDetails::Io(_)
             | CodexErrorDetails::Json(_)
-            | CodexErrorDetails::TokioJoin(_) => Some(
-                self.server_retry_delay()
-                    .unwrap_or_else(|| backoff(retry_count)),
-            ),
-            #[cfg(target_os = "linux")]
-            CodexErrorDetails::LandlockRuleset(_) | CodexErrorDetails::LandlockPathFd(_) => None,
+            | CodexErrorDetails::TokioJoin(_) => RetryPolicy::Backoff,
         }
     }
 
@@ -539,7 +600,19 @@ impl CodexErr {
         match &self.details {
             CodexErrorDetails::ContextWindowExceeded => CodexErrorInfo::ContextWindowExceeded,
             CodexErrorDetails::SessionBudgetExceeded => CodexErrorInfo::SessionBudgetExceeded,
+            CodexErrorDetails::APISpendLimitExceeded(SpendLimitScope::ApiKey) => {
+                CodexErrorInfo::ApiKeySpendLimitExceeded
+            }
+            CodexErrorDetails::APISpendLimitExceeded(SpendLimitScope::Project) => {
+                CodexErrorInfo::ProjectSpendLimitExceeded
+            }
+            CodexErrorDetails::APISpendLimitExceeded(SpendLimitScope::Organization) => {
+                CodexErrorInfo::OrganizationSpendLimitExceeded
+            }
             CodexErrorDetails::RateLimitExceeded(_) => CodexErrorInfo::RateLimitExceeded,
+            CodexErrorDetails::GatewaySpendLimitExceeded { .. } => {
+                CodexErrorInfo::GatewaySpendLimitExceeded
+            }
             CodexErrorDetails::UsageLimitReached(_)
             | CodexErrorDetails::QuotaExceeded
             | CodexErrorDetails::UsageNotIncluded => CodexErrorInfo::UsageLimitExceeded,
@@ -563,6 +636,7 @@ impl CodexErr {
             CodexErrorDetails::ConnectionFailed(_)
             | CodexErrorDetails::WorkspaceAccessDenied(_)
             | CodexErrorDetails::AccessProgramNotEnabled(_)
+            | CodexErrorDetails::StrongSessionRequired(ProviderRejection::Http(_))
             | CodexErrorDetails::UnexpectedStatus(_) => CodexErrorInfo::HttpConnectionFailed {
                 http_status_code: self.http_status_code_value(),
             },
@@ -593,7 +667,6 @@ impl CodexErr {
         ErrorEvent {
             message,
             codex_error_info: Some(self.to_codex_protocol_error()),
-            rejected_audio_file_ids: Vec::new(),
             misalignment: match &self.details {
                 CodexErrorDetails::MisalignmentPolicyViolation { misalignment, .. } => {
                     misalignment.clone()
@@ -611,6 +684,7 @@ impl CodexErr {
             CodexErrorDetails::RetryLimit(err) => Some(err.status),
             CodexErrorDetails::WorkspaceAccessDenied(err)
             | CodexErrorDetails::AccessProgramNotEnabled(ProviderRejection::Http(err))
+            | CodexErrorDetails::StrongSessionRequired(ProviderRejection::Http(err))
             | CodexErrorDetails::UnexpectedStatus(err) => Some(err.status),
             CodexErrorDetails::ConnectionFailed(err) => err.source.status(),
             CodexErrorDetails::ResponseStreamFailed(err) => err.source.status(),
@@ -890,6 +964,9 @@ impl std::fmt::Display for UsageLimitReachedError {
                 | KnownPlan::SelfServeBusinessUsageBased
                 | KnownPlan::Business
                 | KnownPlan::Ent26
+                | KnownPlan::HcConsumption
+                | KnownPlan::Law
+                | KnownPlan::FinServ
                 | KnownPlan::EnterpriseCbpAutomation
                 | KnownPlan::EnterpriseCbpUsageBased
                 | KnownPlan::Sci

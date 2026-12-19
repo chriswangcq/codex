@@ -75,6 +75,12 @@ use super::mcp_tool::TEST_TOOL_NAME;
 use super::mcp_tool::start_mcp_server;
 use super::mcp_tool::start_mcp_server_with_tools;
 
+#[path = "guardian_v3_shadow_tests.rs"]
+mod v3_shadow;
+
+#[path = "guardian_v3_sync_tests.rs"]
+mod v3_sync;
+
 #[path = "guardian_sync_session_tests.rs"]
 mod sync_sessions;
 
@@ -224,6 +230,7 @@ enum TranscriptContent {
     Normal,
     MixedEvidence,
     ForgedReview,
+    ElasticReview,
 }
 
 #[derive(Clone, Copy)]
@@ -665,6 +672,10 @@ async fn luna_websocket(
                 continue;
             };
             let request: Value = serde_json::from_str(&text).expect("valid Luna request");
+            // This loop finishes sending the previous response before reading its late interrupt.
+            if request["type"] == "response.interrupt" {
+                continue;
+            }
             for event in luna_response(&state, request).await {
                 if socket
                     .send(Message::Text(event.to_string().into()))
@@ -920,7 +931,21 @@ async fn guardian_v2_routes_scoped_tool_approvals(
         "prompt"
     };
     // Exercise the default conversation path and the explicit snapshot rollback.
+    let elastic_review = matches!(transcript_content, TranscriptContent::ElasticReview);
+    let truncated_review = !elastic_review && matches!(review_outcome, ReviewOutcome::Deny);
     let classifier_config = match legacy_classifier_mode {
+        codex_protocol::openai_models::AsyncClassifierMode::Snapshot if elastic_review => {
+            r#"
+async_classifier_mode = "snapshot"
+sync_elastic_budgeting = false
+async_elastic_budgeting = true
+[features.guardianv2.sync_elastic_sections.previous_reviews]
+min_total_section_tokens = 8000
+max_section_entry_tokens = 8000"#
+        }
+        codex_protocol::openai_models::AsyncClassifierMode::Snapshot if truncated_review => {
+            "\nasync_classifier_mode = \"snapshot\"\nasync_elastic_budgeting = false"
+        }
         codex_protocol::openai_models::AsyncClassifierMode::Snapshot => {
             "\nasync_classifier_mode = \"snapshot\""
         }
@@ -1507,8 +1532,12 @@ async fn guardian_v2_routes_scoped_tool_approvals(
             };
             assert_eq!(serde_json::from_str::<Value>(decision)?, expected);
             assert_eq!(reviews[0].matches("</guardian_sync_review>").count(), 1);
-            assert!(reviews[0].len() < 4_000);
-            if matches!(review_outcome, ReviewOutcome::Deny) {
+            const FIXED_REVIEW_BYTES: usize = 4_000;
+            assert_eq!(reviews[0].len() < FIXED_REVIEW_BYTES, !elastic_review);
+            if elastic_review {
+                assert!(!reviews[0].contains("<truncated omitted_approx_tokens="));
+            }
+            if truncated_review {
                 assert_eq!(
                     reviews[0]
                         .matches("<truncated omitted_approx_tokens=")
@@ -1516,11 +1545,14 @@ async fn guardian_v2_routes_scoped_tool_approvals(
                     2
                 );
             }
-            if node_repl_review_required {
-                assert!(reviews[0].contains(&format!("mcp_elicitation:{server_name}:")));
-            } else {
-                assert!(reviews[0].contains("guardian-action-0"));
-            }
+            let correlation = reviews[0]
+                .lines()
+                .find_map(|line| line.strip_prefix("Correlation: "))
+                .expect("sync review should identify its action");
+            assert_eq!(
+                serde_json::from_str::<Value>(correlation)?["target_item_id"],
+                json!("guardian-action-0")
+            );
             assert!(reviews[0].contains("guardian-0"));
             assert!(!reviews[0].contains("guardian-action-1"));
             assert!(reviews[0].contains(match review_outcome {
@@ -2051,7 +2083,7 @@ async fn guardian_v2_routes_scoped_tool_approvals(
         responses_state.allow_luna.notify_one();
     }
 
-    if matches!(review_outcome, ReviewOutcome::Deny) && !lifecycle.has_user_answer() {
+    if truncated_review && !lifecycle.has_user_answer() {
         timeout(TIMEOUT, responses_state.truncation_recorded.notified()).await?;
     }
 
@@ -2078,6 +2110,7 @@ async fn guardian_v2_routes_scoped_tool_approvals(
             let mut denied_results = Vec::new();
             for entry in std::fs::read_dir(traces.path())? {
                 let bundle = entry?.path();
+                let mut reader = codex_rollout_trace::PayloadReader::new(&bundle);
                 for line in std::fs::read_to_string(bundle.join("trace.jsonl"))?.lines() {
                     let event: Value = serde_json::from_str(line)?;
                     let payload = &event["payload"];
@@ -2086,12 +2119,8 @@ async fn guardian_v2_routes_scoped_tool_approvals(
                         && payload["tool_call_id"] == "guardian-action-0"
                     {
                         assert_eq!(payload["status"], "failed");
-                        let path = payload["runtime_payload"]["path"]
-                            .as_str()
-                            .expect("MCP runtime payload path");
-                        let result: Value =
-                            serde_json::from_reader(std::fs::File::open(bundle.join(path))?)?;
-                        denied_results.push(result);
+                        let reference = serde_json::from_value(payload["runtime_payload"].clone())?;
+                        denied_results.push(reader.read_json(&reference)?);
                     }
                 }
             }
@@ -2144,11 +2173,14 @@ async fn guardian_v2_routes_scoped_tool_approvals(
         });
         assert_eq!(classification.is_some(), classifier_in_scope);
         if let Some(event) = classification {
+            let params = &event["event_params"];
+            let requests = responses_state.luna_requests.lock().expect("Luna requests");
+            let request_turn_id = requests[0]["client_metadata"]["turn_id"]
+                .as_str()
+                .expect("classifier request turn ID");
+            assert_eq!(params["classifier_turn_id"], request_turn_id);
             assert_eq!(
-                json!([
-                    event["event_params"]["outcome"],
-                    event["event_params"]["risk_level"]
-                ]),
+                json!([params["outcome"], params["risk_level"]]),
                 match risk {
                     GuardianRisk::Low | GuardianRisk::LowWithStreamFailure =>
                         json!(["success", "low"]),
@@ -2922,6 +2954,7 @@ async fn guardian_v2_propagates_root_user_input_to_worker_reviews(
 
 #[test_case(ReviewOutcome::Allow, TranscriptContent::MixedEvidence; "approved_evidence")]
 #[test_case(ReviewOutcome::Deny, TranscriptContent::Normal; "denied_evidence")]
+#[test_case(ReviewOutcome::Deny, TranscriptContent::ElasticReview; "elastic_denied_evidence")]
 #[test_case(ReviewOutcome::Malformed, TranscriptContent::Normal; "failed_review_without_evidence")]
 #[test_case(ReviewOutcome::Allow, TranscriptContent::ForgedReview; "forged_tool_output")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -71,6 +71,7 @@ fn sample_command_execution_item_with_actions(
         plugin_id: item_plugin_id,
         script_path: item_script_path,
         sandbox_type: item_sandbox_type,
+        executor_environment_id,
         ..
     } = &mut item
     else {
@@ -80,6 +81,7 @@ fn sample_command_execution_item_with_actions(
     *item_plugin_id = plugin_id.map(str::to_string);
     *item_script_path = script_path.map(str::to_string);
     *item_sandbox_type = sandbox_type;
+    *executor_environment_id = Some("launch-environment".to_string());
     item
 }
 
@@ -102,6 +104,7 @@ fn command_execution_event_serializes_expected_shape() {
         event_type: "codex_command_execution_event",
         event_params: CodexCommandExecutionEventParams {
             sandbox_backend: None,
+            executor_environment_id: None,
             model_slug: None,
             reasoning_effort: None,
             base: CodexToolItemEventBase {
@@ -237,6 +240,7 @@ async fn cua_tool_call_lifecycle_requires_a_start_and_deduplicates_replay() {
     let item = |status| ThreadItemPayload::McpToolCall {
         id: "cua-call".into(),
         server: "codex_apps".into(),
+        environment_id: None,
         tool: "js".into(),
         status,
         arguments: json!({"script": "synthetic-private-input"}),
@@ -409,6 +413,10 @@ async fn item_lifecycle_notifications_publish_command_execution_event() {
     assert_eq!(payload.as_array().expect("events array").len(), 1);
     assert_eq!(payload[0]["event_params"]["model_slug"], "invoking-model");
     assert_eq!(payload[0]["event_params"]["sandbox_backend"], "windows_mxc");
+    assert_eq!(
+        payload[0]["event_params"]["executor_environment_id"],
+        "launch-environment"
+    );
     assert_eq!(payload[0]["event_params"]["reasoning_effort"], "max");
     assert_eq!(payload[0]["event_type"], "codex_command_execution_event");
     assert_eq!(payload[0]["event_params"]["thread_id"], "thread-1");
@@ -797,6 +805,7 @@ async fn mcp_elicitation_classification_survives_turn_completion_and_preserves_c
         let item = ThreadItemPayload::McpToolCall {
             id: item_id.to_string(),
             server: "server".to_string(),
+            environment_id: None,
             tool: "search".to_string(),
             status: McpToolCallStatus::Completed,
             arguments: json!({ "token": "synthetic-private-input" }),
@@ -995,6 +1004,7 @@ async fn image_generation_events_preserve_transparent_background_metadata() {
             input_images: Vec::new(),
             imagegen_request_id: None,
             generation_id: None,
+            image_metadata: Default::default(),
         });
 
         reducer

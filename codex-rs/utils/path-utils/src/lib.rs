@@ -2,7 +2,13 @@
 
 pub(crate) mod env;
 pub use env::is_wsl;
+mod regular_file;
+pub use regular_file::RegularFileMode;
+pub use regular_file::open_regular_file;
+pub use regular_file::validate_regular_file;
 mod system_commands;
+#[cfg(target_os = "linux")]
+pub use system_commands::linux_system_executable;
 pub use system_commands::system_executable;
 pub use system_commands::system_path;
 
@@ -30,17 +36,22 @@ pub fn normalize_for_path_comparison(path: impl AsRef<Path>) -> std::io::Result<
     Ok(normalize_for_wsl(canonical))
 }
 
-/// Compare paths after applying Codex's filesystem normalization.
+/// Compare paths, skipping filesystem normalization for identical spellings.
 ///
 /// If either path cannot be normalized, this falls back to direct path equality.
 pub fn paths_match_after_normalization(left: impl AsRef<Path>, right: impl AsRef<Path>) -> bool {
+    let left = left.as_ref();
+    let right = right.as_ref();
+    if left.as_os_str() == right.as_os_str() {
+        return true;
+    }
     if let (Ok(left), Ok(right)) = (
-        normalize_for_path_comparison(left.as_ref()),
-        normalize_for_path_comparison(right.as_ref()),
+        normalize_for_path_comparison(left),
+        normalize_for_path_comparison(right),
     ) {
         return left == right;
     }
-    left.as_ref() == right.as_ref()
+    left == right
 }
 
 /// Replace paths equal to `old_path` and remove duplicates, preserving their order.
@@ -161,7 +172,13 @@ pub fn write_atomically(write_path: &Path, contents: &str) -> io::Result<()> {
     std::fs::create_dir_all(parent)?;
     let mut tmp = NamedTempFile::new_in(parent)?;
     tmp.write_all(contents.as_bytes())?;
-    tmp.persist(write_path)?;
+    // Match credential-file replacement: std::fs::rename supports overlapping
+    // readers on Windows, while tempfile::persist's MoveFileExW does not.
+    // Clear the temporary attribute and retain cleanup if publication fails.
+    let (_file, path) = tmp.keep().map_err(|error| error.error)?;
+    let mut path = tempfile::TempPath::try_from_path(path)?;
+    std::fs::rename(&path, write_path)?;
+    path.disable_cleanup(/*disable_cleanup*/ true);
     Ok(())
 }
 

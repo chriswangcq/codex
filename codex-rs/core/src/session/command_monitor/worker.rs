@@ -64,7 +64,7 @@ pub(super) async fn run_monitor_worker(
             tool_use_id,
             event_turn_id,
             process,
-            &output.output_closed_notify,
+            process.output_task_notify(),
             /*archive_rx*/ None,
             stop_rx,
             deadline_fired,
@@ -87,7 +87,7 @@ pub(super) async fn run_monitor_worker(
                 tool_use_id,
                 event_turn_id,
                 process,
-                &output.output_closed_notify,
+                process.output_task_notify(),
                 Some(archive_rx),
                 stop_rx,
                 deadline_fired,
@@ -111,7 +111,7 @@ pub(super) async fn run_monitor_worker(
     let mut process_exit_observed = false;
 
     loop {
-        let output_closed_notified = output.output_closed_notify.notified();
+        let output_closed_notified = process.output_task_notify().notified();
         let deadline_notified = deadline_notify.notified();
         tokio::pin!(output_closed_notified);
         tokio::pin!(deadline_notified);
@@ -156,7 +156,7 @@ pub(super) async fn run_monitor_worker(
                     tool_use_id,
                     event_turn_id,
                     process,
-                    &output.output_closed_notify,
+                    process.output_task_notify(),
                     Some(archive_rx),
                     stop_rx,
                     deadline_fired,
@@ -191,7 +191,7 @@ pub(super) async fn run_monitor_worker(
                 tool_use_id,
                 event_turn_id,
                 process,
-                &output.output_closed_notify,
+                process.output_task_notify(),
                 Some(archive_rx),
                 stop_rx,
                 deadline_fired,
@@ -288,7 +288,7 @@ pub(super) async fn run_monitor_worker(
                         tool_use_id,
                         event_turn_id,
                         process,
-                        &output.output_closed_notify,
+                        process.output_task_notify(),
                         Some(archive_rx),
                         Some(file),
                         stop_rx,
@@ -306,7 +306,7 @@ pub(super) async fn run_monitor_worker(
                         tool_use_id,
                         event_turn_id,
                         process,
-                        &output.output_closed_notify,
+                        process.output_task_notify(),
                         Some(archive_rx),
                         stop_rx,
                         deadline_fired,
@@ -347,7 +347,7 @@ pub(super) async fn run_monitor_worker(
                     tool_use_id,
                     event_turn_id,
                     process,
-                    &output.output_closed_notify,
+                    process.output_task_notify(),
                     Some(archive_rx),
                     stop_rx,
                     deadline_fired,
@@ -391,7 +391,7 @@ pub(super) async fn run_monitor_worker(
                             tool_use_id,
                             event_turn_id,
                             process,
-                            &output.output_closed_notify,
+                            process.output_task_notify(),
                             Some(archive_rx),
                             Some(file),
                             stop_rx,
@@ -409,7 +409,7 @@ pub(super) async fn run_monitor_worker(
                             tool_use_id,
                             event_turn_id,
                             process,
-                            &output.output_closed_notify,
+                            process.output_task_notify(),
                             Some(archive_rx),
                             stop_rx,
                             deadline_fired,
@@ -489,7 +489,7 @@ pub(super) async fn run_monitor_worker(
                                 tool_use_id,
                                 event_turn_id,
                                 process,
-                                &output.output_closed_notify,
+                                process.output_task_notify(),
                                 Some(archive_rx),
                                 stop_rx,
                                 deadline_fired,

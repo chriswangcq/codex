@@ -3,12 +3,12 @@ use codex_extension_api::ResponseItem;
 pub(crate) use codex_features::GuardianV2TranscriptSource as TranscriptSource;
 use codex_guardian_context::CollectedContext;
 use codex_guardian_context::ComposedContext;
-use codex_guardian_context::ContextBudgeting;
 use codex_guardian_context::ContextPresentation;
 use codex_guardian_context::ContextProfile;
 use codex_guardian_context::ContextTarget;
 use codex_guardian_context::ConversationTranscriptConfig;
 use codex_guardian_context::ConversationTranscriptOptions;
+use codex_guardian_context::ElasticBudgetConfig;
 use codex_guardian_context::GuardianRootMessage;
 #[cfg(test)]
 use codex_guardian_context::MANUAL_APPROVAL_DEVELOPER_PREFIX;
@@ -16,6 +16,7 @@ use codex_guardian_context::PlannedAction;
 use codex_guardian_context::PreviousReviews;
 use codex_guardian_context::SectionError;
 use codex_guardian_context::SectionHistory;
+use codex_guardian_context::SectionHistoryItem;
 use codex_guardian_context::SectionInput;
 use codex_guardian_context::TranscriptCursor;
 use codex_guardian_context::TranscriptEntryLimits;
@@ -26,8 +27,8 @@ use codex_guardian_context::TranscriptRetentionConfig;
 use codex_guardian_context::TranscriptSelection;
 use codex_guardian_context::TrustedTool;
 use codex_guardian_context::default_registry;
-use codex_guardian_context::prepare_context;
-use std::borrow::Cow;
+use codex_guardian_context::prepare_async_context;
+use codex_history::RetainedContext;
 
 const DEFAULT_PROFILE: &ContextProfile = &ContextProfile::asynchronous();
 pub(crate) const MAX_MESSAGE_ENTRY_TOKENS: usize =
@@ -44,7 +45,9 @@ pub(crate) struct ContextInput<'a> {
     pub(crate) target: ContextTarget,
     pub(crate) history: &'a dyn ConversationHistorySnapshot,
     pub(crate) root_conversation: &'a [GuardianRootMessage],
-    pub(crate) trusted_user_answers: &'a [String],
+    pub(crate) root_conversation_candidates:
+        Option<&'a codex_guardian_context::RootConversationInput>,
+    pub(crate) trusted_user_answers: &'a [codex_guardian_context::TrustedUserAnswer],
     pub(crate) planned_action: Option<&'a PlannedAction>,
     pub(crate) permissions: Option<&'a codex_guardian_context::PermissionContext>,
     pub(crate) previous_reviews: Option<&'a PreviousReviews>,
@@ -56,6 +59,7 @@ pub(crate) struct ContextInput<'a> {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct TranscriptConfig {
     pub(crate) format: TranscriptFormat,
+    pub(crate) elastic: Option<ElasticBudgetConfig>,
     pub(crate) sources: Vec<TranscriptSource>,
     pub(crate) include_images: bool,
     pub(crate) max_message_entry_tokens: usize,
@@ -69,6 +73,7 @@ impl Default for TranscriptConfig {
     fn default() -> Self {
         Self {
             format: TranscriptFormat::Line,
+            elastic: None,
             sources: vec![TranscriptSource::ToolCalls, TranscriptSource::ToolOutputs],
             include_images: ContextProfile::asynchronous().include_images,
             max_message_entry_tokens: MAX_MESSAGE_ENTRY_TOKENS,
@@ -81,14 +86,17 @@ impl Default for TranscriptConfig {
 }
 
 impl TranscriptConfig {
-    pub(super) fn collect_context(
+    pub(super) fn collect_with_retained(
         &self,
         input: ContextInput<'_>,
+        retained_context: Option<&RetainedContext>,
+        exec_output_matches: impl Fn(&ResponseItem, &[String]) -> bool + Sync,
     ) -> Result<CollectedTranscript, SectionError> {
         let ContextInput {
             target,
             history,
             root_conversation,
+            root_conversation_candidates,
             trusted_user_answers,
             planned_action,
             permissions,
@@ -98,7 +106,7 @@ impl TranscriptConfig {
             node_repl_images,
         } = input;
         let history_version = history.review_history_version();
-        let history = SnapshotHistory(history);
+        let history = SnapshotHistory(history, retained_context);
         let profile = ContextProfile {
             target: ContextTarget::Async,
             transcript_format: self.format,
@@ -122,18 +130,20 @@ impl TranscriptConfig {
                 },
             },
         };
-        let trusted_user_answers = trusted_user_answers
-            .iter()
-            .cloned()
-            .map(Into::into)
-            .collect::<Vec<_>>();
+        let selected_tools = self
+            .elastic
+            .as_ref()
+            .map_or(&[][..], ElasticBudgetConfig::selected_exec_tools);
+        let select_exec_output =
+            |output: &ResponseItem| exec_output_matches(output, selected_tools);
         let context = default_registry().prepare(&SectionInput {
             target,
             history: &history,
             transcript: &profile.transcript,
+            is_selected_exec_output: (!selected_tools.is_empty()).then_some(&select_exec_output),
             root_conversation,
-            root_conversation_candidates: None,
-            trusted_user_answers: &trusted_user_answers,
+            root_conversation_candidates,
+            trusted_user_answers,
             planned_action,
             permissions,
             previous_reviews,
@@ -150,6 +160,7 @@ impl TranscriptConfig {
             context,
             profile,
             history_version,
+            elastic: self.elastic.clone(),
         })
     }
 }
@@ -157,8 +168,9 @@ impl TranscriptConfig {
 /// Captured evidence stays typed until the owning conversation selects its delta.
 pub(super) struct CollectedTranscript {
     context: CollectedContext,
-    profile: ContextProfile,
+    pub(super) profile: ContextProfile,
     history_version: u64,
+    pub(super) elastic: Option<ElasticBudgetConfig>,
 }
 
 impl CollectedTranscript {
@@ -182,42 +194,52 @@ impl CollectedTranscript {
             TranscriptSelection::Full(_) => (0, ContextPresentation::Async),
             TranscriptSelection::Delta { offset, .. } => (offset, ContextPresentation::AsyncDelta),
         };
-        let mut context = prepare_context(
-            Cow::Borrowed(&self.context),
+        let mut context = prepare_async_context(
+            &self.context,
             &self.profile,
             offset,
             presentation,
-            ContextBudgeting::Fixed,
             reviewer_history,
+            self.elastic.as_ref(),
         )?;
-        context.retain_new_native_messages(reviewer_history)?;
+        if self.elastic.is_none() {
+            context.retain_new_native_messages(reviewer_history)?;
+        }
         Ok((context, next))
     }
 }
 
-struct SnapshotHistory<'a>(&'a dyn ConversationHistorySnapshot);
+struct SnapshotHistory<'a>(
+    &'a dyn ConversationHistorySnapshot,
+    Option<&'a RetainedContext>,
+);
 
 impl SectionHistory for SnapshotHistory<'_> {
+    fn audio_transcripts_for<'a>(
+        &'a self,
+        item: &'a ResponseItem,
+        metadata: Option<&'a codex_history::CodexHarnessMetadata>,
+    ) -> Box<dyn Iterator<Item = codex_guardian_context::AudioTranscript<'a>> + Send + 'a> {
+        self.0.audio_transcripts_for(item, metadata)
+    }
+
     fn retained_context(&self) -> Option<&codex_history::RetainedContext> {
-        self.0.retained_context()
+        self.1
     }
 
     fn items(&self) -> Box<dyn Iterator<Item = &ResponseItem> + Send + '_> {
-        Box::new(self.items_with_sources().map(|(item, _)| item))
+        Box::new(self.items_with_sources().map(|(item, _, _)| item))
     }
 
-    fn items_with_sources(
-        &self,
-    ) -> Box<dyn Iterator<Item = (&ResponseItem, Option<&codex_history::RetainedSource>)> + Send + '_>
-    {
+    fn items_with_sources(&self) -> Box<dyn Iterator<Item = SectionHistoryItem<'_>> + Send + '_> {
         self.0.review_items_with_sources()
     }
 
-    fn render_retained_assistant(
+    fn render_original_assistant(
         &self,
         message: &codex_history::RetainedUserMessage,
     ) -> Option<GuardianRootMessage> {
-        codex_core::context::render_retained_assistant_context(message)
+        codex_core::context::render_original_assistant_context(message)
             .map(GuardianRootMessage::Assistant)
     }
 }

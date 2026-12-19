@@ -233,6 +233,8 @@ mod approval_requests;
 mod backend_banners_tests;
 #[path = "tests/bedrock_catalog_tests.rs"]
 mod bedrock_catalog_tests;
+#[path = "tests/cloud_skill_tests.rs"]
+mod cloud_skill_tests;
 #[path = "tests/collaboration_catalog_tests.rs"]
 mod collaboration_catalog_tests;
 #[path = "tests/compaction_tests.rs"]
@@ -302,6 +304,8 @@ mod status_command_tests;
 #[path = "tests/status_surface_command_tests.rs"]
 mod status_surface_command_tests;
 mod status_surface_previews;
+#[path = "tests/statusline_state_tests.rs"]
+mod statusline_state;
 #[path = "tests/subagent_activity_tests.rs"]
 mod subagent_activity;
 #[path = "tests/terminal_program_status.rs"]

@@ -4,6 +4,7 @@
 use super::*;
 use crate::resume_picker::tests::make_row;
 use crate::resume_picker::tests::page;
+use crate::resume_picker::tests::render_picker_list;
 use pretty_assertions::assert_eq;
 fn source() -> (
     Source,
@@ -15,6 +16,7 @@ fn source() -> (
     (
         Source {
             backend_id: BackendId::new(),
+            initial_mode: PageLoadMode::StoreDefault,
             loader: Arc::new(move |request| {
                 let _ = requests.send(request);
             }),
@@ -27,6 +29,7 @@ fn source() -> (
 }
 fn request(token: usize, cursor: Option<PageCursor>) -> PickerLoadRequest {
     PickerLoadRequest::Page(PageLoadRequest {
+        filter_owner: BackendId::new(),
         request_token: token,
         listing_token: token,
         cursor,
@@ -45,6 +48,19 @@ async fn next(receiver: &mut mpsc::UnboundedReceiver<BackgroundEvent>) -> Backgr
         .unwrap()
         .unwrap()
 }
+async fn next_page_request(
+    receiver: &mut mpsc::UnboundedReceiver<PickerLoadRequest>,
+    expected: &str,
+) -> PageLoadRequest {
+    let request = tokio::time::timeout(std::time::Duration::from_secs(2), receiver.recv())
+        .await
+        .unwrap_or_else(|_| panic!("timed out waiting for {expected}"))
+        .unwrap_or_else(|| panic!("worker closed before {expected}"));
+    let PickerLoadRequest::Page(page) = request else {
+        panic!("expected {expected} to be a page request");
+    };
+    page
+}
 fn reply(token: usize, thread: ThreadId, cursor: Option<&str>) -> BackgroundEvent {
     let mut row = make_row("/tmp/worker.jsonl", "2025-01-01T00:00:00Z", "conversation");
     row.thread_id = Some(thread);
@@ -60,6 +76,195 @@ fn reply(token: usize, thread: ThreadId, cursor: Option<&str>) -> BackgroundEven
         )),
     }
 }
+
+#[tokio::test]
+async fn directory_filters_only_query_the_backend_that_owns_the_directory() {
+    let (local, mut local_requests, local_events) = source();
+    let (cloud, mut cloud_requests, _cloud_events) = source();
+    let local_id = local.backend_id;
+    let cloud_id = cloud.backend_id;
+    let (output, mut events) = mpsc::unbounded_channel();
+    let PickerBackground { loader, task } = spawn(vec![cloud, local], output);
+    let cwd = PathBuf::from("/tmp/project");
+    let mut picker = PickerState::new(
+        local_id,
+        FrameRequester::test_dummy(),
+        loader,
+        ProviderFilter::All,
+        /*show_all*/ false,
+        Some(cwd.clone()),
+        SessionPickerAction::Resume,
+    );
+    picker.cloud_backends.insert(cloud_id);
+    picker.set_repo_filter_available(/*available*/ true);
+    picker.start_initial_load();
+    let toolbar = toolbar_for_width(&picker, /*width*/ 20).to_string();
+    insta::assert_snapshot!(toolbar.trim_end(), @"Filter: Cwd");
+    for mode in [SessionFilterMode::Cwd, SessionFilterMode::Repo] {
+        let mut request = next_page_request(&mut local_requests, "local listing").await;
+        assert_eq!(
+            (request.filter_mode, request.cwd_filter.as_ref()),
+            (mode, Some(&cwd))
+        );
+        // Fail Cwd immediately and Repo after a successful first page.
+        if mode == SessionFilterMode::Repo {
+            let mut row = make_row("/tmp/local.jsonl", "2025-01-01T00:00:00Z", "local session");
+            row.cwd = Some(cwd.clone());
+            row.thread_id = Some(ThreadId::new());
+            local_events
+                .send(BackgroundEvent::Page {
+                    request_token: request.request_token,
+                    search_token: None,
+                    mode: request.mode,
+                    page: Ok(page(
+                        vec![row],
+                        Some("next"),
+                        /*num_scanned_files*/ 1,
+                        /*reached_scan_cap*/ false,
+                    )),
+                })
+                .unwrap();
+            while picker.pagination.is_loading() {
+                picker
+                    .handle_background_event(next(&mut events).await)
+                    .await
+                    .unwrap();
+            }
+            picker.load_more_if_needed(LoadTrigger::Scroll);
+            request = next_page_request(&mut local_requests, "older sessions").await;
+        }
+        local_events
+            .send(BackgroundEvent::Page {
+                request_token: request.request_token,
+                search_token: None,
+                mode: request.mode,
+                page: Err(std::io::Error::other("local listing failed")),
+            })
+            .unwrap();
+        while picker.pagination.is_loading() {
+            picker
+                .handle_background_event(next(&mut events).await)
+                .await
+                .unwrap();
+        }
+        picker.handle_key(KeyCode::Tab.into()).await.unwrap();
+        if mode == SessionFilterMode::Cwd {
+            let list = render_picker_list(&picker, /*width*/ 72, /*height*/ 1);
+            insta::assert_snapshot!(list.trim_end(), @"Could not load sessions. Switch to All to see other backends.");
+        } else {
+            assert_eq!(picker.filtered_rows.len(), 1);
+            let label =
+                picker_footer_progress_label(&picker, /*list_height*/ 6, /*width*/ 72);
+            insta::assert_snapshot!(label.trim(), @"Could not load older sessions. Try All.");
+        }
+        picker.change_filter_mode(ToolbarValueDirection::Next);
+        assert_eq!(render_empty_state_line(&picker), loading_sessions_line());
+    }
+    // The first Cloud request must be the unfiltered listing.
+    for requests in [&mut local_requests, &mut cloud_requests] {
+        let page = next_page_request(requests, "all sessions").await;
+        assert_eq!(
+            (page.filter_mode, page.cwd_filter),
+            (SessionFilterMode::All, None)
+        );
+    }
+    drop(picker);
+    task.await.unwrap();
+}
+
+#[tokio::test]
+async fn mixed_sources_keep_indexed_and_recovery_modes_separate() {
+    let (mut indexed, mut indexed_requests, indexed_events) = source();
+    indexed.initial_mode = PageLoadMode::StateDbOnly;
+    let (mut recovering, mut recovering_requests, recovering_events) = source();
+    recovering.initial_mode = PageLoadMode::StateDbOnly;
+    let (remote, mut remote_requests, remote_events) = source();
+    let (output, mut events) = mpsc::unbounded_channel();
+    let PickerBackground { loader, task } = spawn(vec![indexed, recovering, remote], output);
+
+    loader(request(/*token*/ 1, /*cursor*/ None));
+    for (requests, expected) in [
+        (&mut indexed_requests, PageLoadMode::StateDbOnly),
+        (&mut recovering_requests, PageLoadMode::StateDbOnly),
+        (&mut remote_requests, PageLoadMode::StoreDefault),
+    ] {
+        let page = next_page_request(requests, "initial source listing").await;
+        assert_eq!(page.mode, expected);
+    }
+
+    remote_events
+        .send(reply(
+            /*token*/ 1,
+            ThreadId::new(),
+            /*cursor*/ None,
+        ))
+        .unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        BackgroundEvent::PartialPage { .. }
+    ));
+    assert!(matches!(
+        next(&mut events).await,
+        BackgroundEvent::Page { .. }
+    ));
+    indexed_events
+        .send(reply(
+            /*token*/ 1,
+            ThreadId::new(),
+            Some("indexed-next"),
+        ))
+        .unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        BackgroundEvent::PartialPage { .. }
+    ));
+    recovering_events
+        .send(BackgroundEvent::Page {
+            request_token: 1,
+            search_token: None,
+            mode: PageLoadMode::StateDbOnly,
+            page: Err(std::io::Error::other("indexed listing failed")),
+        })
+        .unwrap();
+    let fallback = next_page_request(&mut recovering_requests, "source-specific repair").await;
+    assert_eq!(fallback.mode, PageLoadMode::StoreDefault);
+    recovering_events
+        .send(reply(
+            /*token*/ 1,
+            ThreadId::new(),
+            Some("recovery-next"),
+        ))
+        .unwrap();
+    assert!(matches!(
+        next(&mut events).await,
+        BackgroundEvent::PartialPage { .. }
+    ));
+
+    loader(request(/*token*/ 2, Some(PageCursor::Catalog)));
+    for (requests, expected_mode, expected_cursor) in [
+        (
+            &mut indexed_requests,
+            PageLoadMode::StateDbOnly,
+            "indexed-next",
+        ),
+        (
+            &mut recovering_requests,
+            PageLoadMode::StoreDefault,
+            "recovery-next",
+        ),
+    ] {
+        let page = next_page_request(requests, "continuation page").await;
+        assert_eq!(page.mode, expected_mode);
+        assert!(
+            matches!(page.cursor, Some(PageCursor::AppServer(cursor)) if cursor == expected_cursor)
+        );
+    }
+    assert!(remote_requests.try_recv().is_err());
+
+    drop(loader);
+    task.await.unwrap();
+}
+
 #[tokio::test]
 async fn sources_stream_rows_and_route_actions_to_each_source() {
     let (first, mut first_requests, first_events) = source();
@@ -329,7 +534,8 @@ async fn late_source_failure_finishes_catalog_progress() {
 
 #[tokio::test]
 async fn single_source_initial_failure_preserves_fallback_error() {
-    let (source, mut requests, replies) = source();
+    let (mut source, mut requests, replies) = source();
+    source.initial_mode = PageLoadMode::StateDbOnly;
     let (output, mut events) = mpsc::unbounded_channel();
     let PickerBackground { loader, task } = spawn(vec![source], output);
     let PickerLoadRequest::Page(mut initial) = request(/*token*/ 1, /*cursor*/ None) else {
@@ -337,9 +543,7 @@ async fn single_source_initial_failure_preserves_fallback_error() {
     };
     initial.mode = PageLoadMode::StateDbOnly;
     loader(PickerLoadRequest::Page(initial));
-    let Some(PickerLoadRequest::Page(initial)) = requests.recv().await else {
-        panic!("expected initial listing")
-    };
+    let initial = next_page_request(&mut requests, "initial listing").await;
     assert_eq!(initial.mode, PageLoadMode::StateDbOnly);
     replies
         .send(BackgroundEvent::Page {
@@ -349,9 +553,7 @@ async fn single_source_initial_failure_preserves_fallback_error() {
             page: Err(std::io::Error::other("indexed listing failed")),
         })
         .unwrap();
-    let Some(PickerLoadRequest::Page(fallback)) = requests.recv().await else {
-        panic!("expected store fallback")
-    };
+    let fallback = next_page_request(&mut requests, "store fallback").await;
     assert_eq!(fallback.mode, PageLoadMode::StoreDefault);
     replies
         .send(BackgroundEvent::Page {
@@ -375,6 +577,14 @@ async fn single_source_initial_failure_preserves_fallback_error() {
     };
     assert_eq!(mode, PageLoadMode::StoreDefault);
     assert_eq!(err.to_string(), "store listing failed");
+
+    let PickerLoadRequest::Page(mut recovery) = request(/*token*/ 2, /*cursor*/ None) else {
+        unreachable!()
+    };
+    recovery.listing_token = 1;
+    loader(PickerLoadRequest::Page(recovery));
+    let recovery = next_page_request(&mut requests, "explicit recovery request").await;
+    assert_eq!(recovery.mode, PageLoadMode::StoreDefault);
     drop(loader);
     task.await.unwrap();
 }
@@ -499,6 +709,7 @@ async fn detached_picker_cleanup_drains_accepted_mutations() {
     });
     let source = Source {
         backend_id,
+        initial_mode: PageLoadMode::StoreDefault,
         loader: Arc::new(move |request| {
             let _ = requests.send(request);
         }),

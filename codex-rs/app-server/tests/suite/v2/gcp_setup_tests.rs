@@ -104,11 +104,12 @@ async fn setup_gcp_saves_overrides_restores_adc_and_refreshes_catalog() -> Resul
         .context("bundled catalog must include a supported Vertex model")?;
     model.visibility = ModelVisibility::List;
     model.supported_in_api = true;
-    let mut unsupported_model = model.clone();
-    unsupported_model.slug = "test-non-vertex-model".to_string();
-    // Make the startup catalog's default distinguishable from the GCP default.
-    unsupported_model.priority = model.priority - 1;
-    catalog.models.push(unsupported_model);
+    let mut custom_model = model.clone();
+    custom_model.slug = "custom-vertex-model".to_string();
+    custom_model.priority = model.priority - 1;
+    // Switching providers should keep the custom default and remove Fast.
+    custom_model.additional_speed_tiers = vec!["fast".to_string()];
+    catalog.models.push(custom_model);
     let catalog_path = home.join("models.json");
     std::fs::write(&catalog_path, serde_json::to_vec(&catalog)?)?;
     let config_path = home.join("config.toml");
@@ -116,7 +117,9 @@ async fn setup_gcp_saves_overrides_restores_adc_and_refreshes_catalog() -> Resul
         "model_catalog_json": catalog_path,
         "model_providers": {"gcp": {"http_headers": {"X-Existing": "preserved"}}}
     });
-    std::fs::write(&config_path, toml::to_string(&expected_config)?)?;
+    let mut initial_config = expected_config.clone();
+    initial_config["model_providers"]["gcp"]["base_url"] = json!("https://vertex.example.com/v1");
+    std::fs::write(&config_path, toml::to_string(&initial_config)?)?;
     let selected = home.join("selected.json");
     let ambient = home.join("ambient.json");
     for file in [&selected, &ambient] {
@@ -137,6 +140,8 @@ async fn setup_gcp_saves_overrides_restores_adc_and_refreshes_catalog() -> Resul
         })
         .await?;
     assert_eq!(before.data.len(), 2);
+    assert_eq!(before.data[0].model, "custom-vertex-model");
+    assert_eq!(before.data[0].additional_speed_tiers, ["fast"]);
 
     let _: GcpSetupResponse = app_server
         .request(|request_id| ClientRequest::GcpSetup {
@@ -163,8 +168,11 @@ async fn setup_gcp_saves_overrides_restores_adc_and_refreshes_catalog() -> Resul
             params: ModelListParams::default(),
         })
         .await?;
-    assert_eq!(after.data.len(), 1);
-    assert_eq!(after.data[0].model, "gpt-6.1-sol");
+    assert_eq!(after.data.len(), 2);
+    assert_eq!(after.data[0].model, "custom-vertex-model");
+    assert!(after.data[0].is_default);
+    assert!(after.data[0].additional_speed_tiers.is_empty());
+    assert_eq!(after.data[1].model, "gpt-6.1-sol");
 
     // A managed GCP selection takes precedence without replacing the user's preference.
     expected_config["model_provider"] = json!("openai");
@@ -206,7 +214,8 @@ async fn setup_gcp_rejects_invalid_inputs_and_credentials_before_saving() -> Res
     let home = TempDir::new()?;
     let home = home.path();
     let config_path = home.join("config.toml");
-    std::fs::write(&config_path, "")?;
+    let initial_config = "[model_providers.gcp]\nbase_url = 'https://vertex.example.com/v1'\n";
+    std::fs::write(&config_path, initial_config)?;
     let invalid = home.join("invalid.json");
     std::fs::write(&invalid, r#"["authorized_user"]"#)?;
     let mut server = gcp_app_server(
@@ -231,7 +240,7 @@ async fn setup_gcp_rejects_invalid_inputs_and_credentials_before_saving() -> Res
     std::fs::write(home.join("fail"), "")?;
     let error = setup_error(&mut server, params).await?;
     assert_eq!(error.data, Some(json!({"reason": "authCommandFailed"})));
-    assert_eq!(std::fs::read_to_string(config_path)?, "");
+    assert_eq!(std::fs::read_to_string(config_path)?, initial_config);
     Ok(())
 }
 
@@ -278,7 +287,7 @@ async fn setup_gcp_rejects_policy_and_endpoint_conflicts_before_saving() -> Resu
         (
             "managed_config.toml",
             "[model_providers.gcp]\nbase_url = 'https://vertex.example.com/v1'",
-            "Google Cloud has a custom `base_url`",
+            "Cannot configure `model_providers.gcp.base_url`: Overridden by legacy managed_config.toml",
         ),
         (
             "requirements.toml",

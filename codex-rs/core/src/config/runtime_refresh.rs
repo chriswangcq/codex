@@ -4,6 +4,7 @@
 
 use crate::config::Config;
 use crate::config::ManagedFeatures;
+use crate::config::ProjectLayers;
 use crate::config::constrain_mcp_servers;
 use crate::config::resolve_tool_suggest_config_from_layer_stack;
 use codex_config::McpServerAuth;
@@ -49,10 +50,12 @@ impl Config {
             RuntimeConfigRefresh::Mcp => Self::layer_stack_preserving_session(
                 &self.config_layer_stack,
                 &incoming.config_layer_stack,
+                ProjectLayers::Refreshed,
             )?
             .with_user_layer_from(&self.config_layer_stack),
         };
         if matches!(scope, RuntimeConfigRefresh::Mcp) {
+            layers.retain_guardian_threshold_inputs_from(&self.config_layer_stack);
             let session_override = |key: &str| {
                 incoming
                     .config_layer_stack
@@ -89,6 +92,7 @@ impl Config {
         // Enterprise opt-in always comes from trusted layers instead.
         for feature in [
             Feature::McpConnectionSharing,
+            Feature::McpSharedReplCwd,
             Feature::McpLazyStdioStartup,
             Feature::SecretAuthStorage,
             Feature::McpOAuthRefreshCoordination,
@@ -213,12 +217,30 @@ impl Config {
         }
         config.config_layer_stack = layers
             .with_mcp_ema_cancellation(self.config_layer_stack.mcp_ema_cancellation().clone());
+        // Startup and publication assign a revision when Guardian owns the policy.
+        if matches!(scope, RuntimeConfigRefresh::Mcp) && self.guardian_policy_revision != 0 {
+            config
+                .config_layer_stack
+                .retain_guardian_policy_from(&self.config_layer_stack);
+        }
         config.plugins = cfg.plugins;
         if enterprise_retired {
             config.disable_mcp_enterprise_auth();
         }
         config.validate_windows_mxc_requirement()?;
         Ok(config)
+    }
+
+    pub(crate) fn retain_guardian_policy_from(&mut self, current: &Self) {
+        self.config_layer_stack
+            .retain_guardian_policy_from(&current.config_layer_stack);
+        self.guardian_policy_config
+            .clone_from(&current.guardian_policy_config);
+        self.guardian_extra_policy
+            .clone_from(&current.guardian_extra_policy);
+        self.guardian_policy_revision = current.guardian_policy_revision;
+        self.requested_approvals_reviewer = current.requested_approvals_reviewer;
+        self.approvals_reviewer = current.approvals_reviewer;
     }
 
     /// Disables enterprise MCP authorization while preserving unrelated MCP servers.

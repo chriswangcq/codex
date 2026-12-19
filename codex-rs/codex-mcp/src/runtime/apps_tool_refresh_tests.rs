@@ -14,7 +14,8 @@ async fn stale_apps_refresh_does_not_publish() -> anyhow::Result<()> {
     )?;
     let auth_manager =
         AuthManager::from_auth_for_testing_with_home(auth.clone(), home.path().to_path_buf());
-    let cache = ConnectorRuntimeManager::<ToolInfo>::default().context(
+    let cache = crate::connection_manager::tests::shared_apps_context(
+        &ConnectorRuntimeManager::default(),
         home.path().to_path_buf(),
         ConnectorRuntimeContextKey::personal(
             /*account_id*/ None, /*chatgpt_user_id*/ None,
@@ -36,6 +37,7 @@ async fn stale_apps_refresh_does_not_publish() -> anyhow::Result<()> {
         .expect("Apps catalog is ready");
     let runtime = McpRuntime::empty(/*prefix_mcp_tool_names*/ true);
     runtime.current.store(Arc::new(PublishedMcpRuntime {
+        startup_input: None,
         connections: connections.clone(),
         config: Some(Arc::new(crate::mcp::tests::test_mcp_config(
             home.path().to_path_buf(),
@@ -58,7 +60,13 @@ async fn stale_apps_refresh_does_not_publish() -> anyhow::Result<()> {
         _ = started.notified() => {}
         _ = &mut refresh => panic!("refresh completed before tools/list was released"),
     }
+    let admit_hook = runtime.capture_app_hook_admission();
+    admit_hook()?;
     runtime.invalidate_apps_tool_refresh();
+    assert!(
+        admit_hook().is_err(),
+        "pending config refresh revokes hook admission before publication"
+    );
     release.notify_one();
     assert!(
         refresh.await?.is_none(),
@@ -71,7 +79,10 @@ async fn stale_apps_refresh_does_not_publish() -> anyhow::Result<()> {
         _ = started.notified() => {}
         _ = &mut refresh => panic!("refresh completed before tools/list was released"),
     }
+    let admit_hook = runtime.capture_app_hook_admission();
+    admit_hook()?;
     auth_manager.logout().await?;
+    assert!(admit_hook().is_err(), "logout revokes hook admission");
     release.notify_one();
     assert!(refresh.await?.is_none(), "logout supersedes the fetch");
 

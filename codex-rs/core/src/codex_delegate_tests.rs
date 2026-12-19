@@ -56,6 +56,7 @@ async fn forward_events_filters_private_events_before_blocked_send_is_cancelled(
             msg: EventMsg::TurnAborted(TurnAbortedEvent {
                 root_turn_id: None,
                 turn_id: Some("turn-1".to_string()),
+                client_turn_id: None,
                 started_at: None,
                 reason: TurnAbortReason::Interrupted,
                 error: None,
@@ -76,7 +77,9 @@ async fn forward_events_filters_private_events_before_blocked_send_is_cancelled(
     for msg in [
         EventMsg::McpStartupUpdate(McpStartupUpdateEvent {
             server: "pending".to_string(),
+            environment_id: None,
             status: McpStartupStatus::Starting,
+            duration_ms: None,
         }),
         EventMsg::McpStartupComplete(McpStartupCompleteEvent::default()),
     ] {
@@ -126,11 +129,13 @@ async fn forward_events_filters_private_events_before_blocked_send_is_cancelled(
         ops.push(sub.op);
     }
     assert!(
-        ops.iter().any(|op| matches!(op, Op::Interrupt)),
+        ops.iter()
+            .any(|op| matches!(op.as_protocol(), Some(Op::Interrupt))),
         "expected Interrupt op after cancellation"
     );
     assert!(
-        ops.iter().any(|op| matches!(op, Op::Shutdown)),
+        ops.iter()
+            .any(|op| matches!(op.as_protocol(), Some(Op::Shutdown))),
         "expected Shutdown op after cancellation"
     );
 }
@@ -152,7 +157,7 @@ async fn forward_ops_preserves_submission_trace_context() {
 
     let submission = Submission {
         id: "sub-1".to_string(),
-        op: Op::Interrupt,
+        op: Op::Interrupt.into(),
         turn_extension_init: None,
         trace: Some(codex_protocol::protocol::W3cTraceContext {
             traceparent: Some(
@@ -165,7 +170,7 @@ async fn forward_ops_preserves_submission_trace_context() {
         residency_guard: None,
         message_delivery: None,
     };
-    tx_ops.send(submission).await.unwrap();
+    tx_ops.send(Box::new(submission)).await.unwrap();
     drop(tx_ops);
 
     let forwarded = timeout(Duration::from_secs(1), rx_sub.recv())
@@ -173,7 +178,7 @@ async fn forward_ops_preserves_submission_trace_context() {
         .expect("forward_ops hung")
         .expect("forwarded submission missing");
     assert_eq!("sub-1", forwarded.id);
-    assert!(matches!(forwarded.op, Op::Interrupt));
+    assert!(matches!(forwarded.op.as_protocol(), Some(Op::Interrupt)));
     assert_eq!(
         forwarded.trace,
         Some(codex_protocol::protocol::W3cTraceContext {
@@ -404,12 +409,14 @@ async fn delegate_isolation_does_not_depend_on_attribution() {
         );
         let expected_roots = match isolation {
             codex_extension_api::SessionIsolation::Inherit => vec![root.clone()],
-            codex_extension_api::SessionIsolation::Isolated => Vec::new(),
+            codex_extension_api::SessionIsolation::Isolated
+            | codex_extension_api::SessionIsolation::Explicit => Vec::new(),
         };
         assert_eq!(session.services.selected_capability_roots, expected_roots);
         let expected_disabled_plugins = match isolation {
             codex_extension_api::SessionIsolation::Inherit => vec!["parent-root".to_string()],
-            codex_extension_api::SessionIsolation::Isolated => Vec::new(),
+            codex_extension_api::SessionIsolation::Isolated
+            | codex_extension_api::SessionIsolation::Explicit => Vec::new(),
         };
         assert_eq!(
             session.thread_settings_snapshot().await.disabled_plugin_ids,
@@ -463,6 +470,50 @@ async fn run_codex_thread_interactive_rejects_approval_policy_that_can_prompt() 
                     if message == "Codex delegates require approval policy `never`"
             )
     ));
+}
+
+#[tokio::test]
+async fn delegate_inherits_remaining_websocket_cooldown() {
+    let (parent, context, _events) =
+        crate::session::tests::make_session_and_context_with_rx().await;
+    let parent_client = &parent.services.model_client;
+    assert!(
+        parent_client
+            .new_session()
+            .try_switch_fallback_transport(&context.session_telemetry, &CodexErr::Timeout)
+    );
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(2)).await;
+    tokio::time::resume();
+
+    let mut config = context.config.as_ref().clone();
+    config.permissions.approval_policy = Constrained::allow_only(AskForApproval::Never);
+    let (child, io) = run_codex_thread_interactive(
+        config,
+        Arc::clone(&parent.services.auth_manager),
+        Arc::clone(&parent.services.models_manager),
+        Arc::clone(&parent),
+        Arc::clone(&context),
+        context.initial_environments.clone(),
+        CancellationToken::new(),
+        SubAgentSource::Review,
+        codex_extension_api::SessionIsolation::Inherit,
+        /*initial_history*/ None,
+        crate::session::GitEnrichmentPolicy::Fresh,
+        codex_sandboxing::WindowsSandboxProxySettingsMode::Reconcile,
+    )
+    .await
+    .expect("start delegate during fallback");
+    let child_client = &child.services.model_client;
+    child_client.retry_websocket_at_request_start();
+    assert!(!child_client.responses_websocket_enabled());
+    tokio::time::pause();
+    tokio::time::advance(Duration::from_mins(3)).await;
+    tokio::time::resume();
+    child_client.retry_websocket_at_request_start();
+    assert!(child_client.responses_websocket_enabled());
+    assert!(!parent_client.responses_websocket_enabled());
+    io.shutdown_and_wait().await.expect("shut down delegate");
 }
 
 /// Private delegates participate in tree shutdown even though they are not manager-visible.

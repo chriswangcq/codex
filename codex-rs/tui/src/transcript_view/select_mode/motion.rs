@@ -1,5 +1,6 @@
 //! Cursor motions and marked-range derivation for keyboard transcript selection.
 
+use super::table::TableMarkKind;
 use super::*;
 use crossterm::event::KeyCode;
 use unicode_segmentation::UnicodeSegmentation;
@@ -23,7 +24,28 @@ impl TranscriptView {
         let cursor = mode.cursor(selection);
         let snapshot = self.snapshot_cells();
         let cells = snapshot.as_deref().unwrap_or(cells);
+        if let Some(mark) = mode.mark
+            && let Scope::Block(block) = mark.scope
+        {
+            self.move_block(cells, mark, block, motion);
+            return;
+        }
         let next = match motion {
+            _ if let Some((mark, table)) =
+                mode.mark.and_then(|mark| Some((mark, mark.table()?))) =>
+            {
+                if table.kind == TableMarkKind::Cells {
+                    self.move_select_table(cells, mode, mark, motion);
+                    return;
+                }
+                self.move_cell_text_cursor(
+                    cells,
+                    mark,
+                    table.active,
+                    motion,
+                    &mut mode.preferred_column,
+                )
+            }
             CursorMotion::Character(code) => {
                 mode.preferred_column = None;
                 self.move_select_character(cells, cursor, code)
@@ -31,7 +53,8 @@ impl TranscriptView {
             CursorMotion::Rows(rows) => {
                 let index = self.resolve(cells, cursor);
                 let layout = self.layout(cells, index);
-                let column = mode.preferred_column.or_else(|| {
+                let padding_column = mode.padding_column(self.area.width);
+                let column = mode.preferred_column.or(padding_column).or_else(|| {
                     layout.as_ref().map(|layout| {
                         let row = layout
                             .row_for_offset(cursor.offset)
@@ -62,7 +85,9 @@ impl TranscriptView {
             }
             CursorMotion::Beginning | CursorMotion::End => {
                 mode.preferred_column = None;
-                if matches!(motion, CursorMotion::Beginning) && self.history.has_unloaded_history()
+                if matches!(motion, CursorMotion::Beginning)
+                    && !self.has_dot_focus()
+                    && self.history.has_unloaded_history()
                 {
                     self.jump_to_beginning(cells);
                 }
@@ -73,10 +98,17 @@ impl TranscriptView {
             self.select_mode = Some(mode);
             return;
         };
+        if self.dot_focus.is_some() && cursor.key != next.key {
+            return;
+        }
+
         if let Some(mark) = &mut mode.mark {
             mark.active = next;
             mark.active_edges = None;
-        } else if let Some(selection) = &mut self.selection {
+        } else if let Some(selection) = &mut self.selection
+            && (next != cursor || mode.table_caret.is_none())
+        {
+            mode.table_caret = None;
             selection.set_keyboard_range(next, next);
         }
         self.select_mode = Some(mode);
@@ -170,7 +202,7 @@ impl TranscriptView {
         Some(cursor)
     }
 
-    fn move_select_word(
+    pub(super) fn move_select_word(
         &mut self,
         cells: &[Arc<dyn HistoryCell>],
         cursor: Anchor,
@@ -189,9 +221,7 @@ impl TranscriptView {
             } else {
                 0
             };
-            let mut words = text
-                .split_word_bound_indices()
-                .filter(|(_, word)| word.chars().any(char::is_alphanumeric));
+            let mut words = selectable_words(text);
             let found = if backward {
                 words
                     .rfind(|(start, _)| *start < offset)
@@ -231,7 +261,7 @@ impl TranscriptView {
         }
     }
 
-    fn move_select_line(
+    pub(super) fn move_select_line(
         &mut self,
         cells: &[Arc<dyn HistoryCell>],
         cursor: Anchor,
@@ -265,9 +295,17 @@ impl TranscriptView {
         cells: &[Arc<dyn HistoryCell>],
         end: bool,
     ) -> Option<Anchor> {
-        let count = cells.len() + usize::from(self.layout(cells, cells.len()).is_some());
-        let mut index = if end { count.checked_sub(1)? } else { 0 };
-        loop {
+        let mut entries = if let Some(focus) = &self.dot_focus {
+            let index = focus.index_in(cells)?;
+            index..index + 1
+        } else {
+            0..cells.len() + usize::from(self.layout(cells, cells.len()).is_some())
+        };
+        while let Some(index) = if end {
+            entries.next_back()
+        } else {
+            entries.next()
+        } {
             let layout = self.layout(cells, index)?;
             let offset = if end {
                 selectable_graphemes(layout.text())
@@ -286,23 +324,24 @@ impl TranscriptView {
                     row_bias: 0,
                 });
             }
-            if end {
-                index = index.checked_sub(1)?;
-            } else {
-                index += 1;
-                if index >= count {
-                    return None;
-                }
-            }
         }
+        None
     }
 
-    pub(super) fn sync_select_range(&mut self, cells: &[Arc<dyn HistoryCell>]) {
+    pub(in crate::transcript_view) fn sync_select_range(&mut self, cells: &[Arc<dyn HistoryCell>]) {
         let Some(mark) = self.select_mode.and_then(|mode| mode.mark) else {
             return;
         };
         let snapshot = self.snapshot_cells();
         let cells = snapshot.as_deref().unwrap_or(cells);
+        if let Scope::Block(block) = mark.scope {
+            self.sync_block_range(cells, mark, block);
+            return;
+        }
+        if let Some(table) = mark.table() {
+            self.sync_select_table(cells, mark, table);
+            return;
+        }
         let after_anchor = self.after_grapheme(cells, mark.anchor);
         let after_active = self.after_grapheme(cells, mark.active);
         let origin = match mark.unit {
@@ -437,4 +476,9 @@ impl TranscriptView {
 fn selectable_graphemes(text: &str) -> impl DoubleEndedIterator<Item = (usize, &str)> {
     text.grapheme_indices(/*is_extended*/ true)
         .filter(|(_, grapheme)| !grapheme.contains('\n'))
+}
+
+pub(super) fn selectable_words(text: &str) -> impl DoubleEndedIterator<Item = (usize, &str)> {
+    text.split_word_bound_indices()
+        .filter(|(_, word)| word.chars().any(char::is_alphanumeric))
 }

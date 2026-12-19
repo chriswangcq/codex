@@ -2,6 +2,21 @@ use super::*;
 use pretty_assertions::assert_eq;
 
 #[test]
+fn cloud_exec_rejects_unsupported_options_before_starting_a_thread() {
+    for args in [
+        vec!["--cloud", "--ephemeral", "hello"],
+        vec!["review", "--cloud", "--uncommitted"],
+        vec!["fork", "--cloud", "thread", "hello"],
+        vec!["resume", "--cloud", "--env", "saved", "thread", "hello"],
+        vec!["--cloud", "--remote", "unix://", "hello"],
+    ] {
+        let cli = Cli::try_parse_from(std::iter::once("codex-exec").chain(args)).unwrap();
+        assert!(cli.cloud.enabled);
+        assert!(crate::remote::validate_cloud(&cli).is_err());
+    }
+}
+
+#[test]
 fn resume_parses_prompt_after_global_flags() {
     const PROMPT: &str = "echo resume-with-global-flags-after-subcommand";
     let cli = Cli::parse_from([
@@ -150,4 +165,36 @@ fn worktree_flag_is_accepted_before_fork_subcommand() {
 
     assert!(cli.worktree);
     assert!(matches!(cli.command, Some(Command::Fork(_))));
+}
+
+#[test]
+fn subagent_preference_follows_the_last_flag_on_local_prompts() {
+    for (args, expected) in [
+        (vec!["hello"], None),
+        (vec!["--", "--subagents"], None),
+        (vec!["--", "--no-subagents"], None),
+        (vec!["--subagents", "--no-subagents", "hello"], Some(false)),
+        (vec!["--no-subagents", "--subagents", "hello"], Some(true)),
+    ] {
+        let prompt = args.last().copied();
+        let mut cli = Cli::try_parse_from(std::iter::once("codex-exec").chain(args)).unwrap();
+        cli.apply_launch_flags().unwrap();
+        assert_eq!(cli.prompt.as_deref(), prompt);
+        let expected = expected.map(|v| format!("agents.enabled={v}"));
+        assert_eq!(cli.config_overrides.raw_overrides, expected.as_slice());
+    }
+}
+
+#[test]
+fn subagent_flags_require_a_fresh_local_exec_prompt() {
+    for args in [
+        vec!["--subagents", "review", "--uncommitted"],
+        vec!["--no-subagents", "resume", "--last"],
+        vec!["--subagents", "fork", "id"],
+        vec!["--remote", "unix://", "--no-subagents"],
+        vec!["--cloud", "--no-subagents", "hello"],
+    ] {
+        let mut cli = Cli::try_parse_from(std::iter::once("codex-exec").chain(args)).unwrap();
+        assert!(cli.apply_launch_flags().is_err());
+    }
 }

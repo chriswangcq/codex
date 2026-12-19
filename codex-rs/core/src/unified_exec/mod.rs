@@ -7,14 +7,14 @@
 //!   retry semantics in a single, descriptive flow.
 //! - Spawns the PTY from a sandbox-transformed `ExecRequest`; on sandbox denial,
 //!   retries without sandbox when policy allows (no re‑prompt thanks to caching).
-//! - Uses the shared `is_likely_sandbox_denied` heuristic to keep denial messages
+//! - Uses the shared `SandboxDenial::detect` heuristic to keep denial messages
 //!   consistent with other exec paths.
 //!
 //! Flow at a glance (open process)
 //! 1) Build a small request `{ command, cwd }`.
 //! 2) Orchestrator: approval (bypass/cache/prompt) → select sandbox → run.
-//! 3) Runtime: transform `SandboxTransformRequest` -> `ExecRequest` -> spawn PTY.
-//! 4) If denial, orchestrator retries with `SandboxType::None`.
+//! 3) Prepare the approved sandbox on the execution host, then spawn the PTY.
+//! 4) On sandbox denial, the orchestrator may authorize a retry with different permissions.
 //! 5) Process handle is returned with streaming output + metadata.
 //!
 //! This keeps policy logic and user interaction centralized while the PTY/process
@@ -41,6 +41,7 @@ use rand::rng;
 use tokio::sync::Mutex;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::session::session::Session;
 use crate::session::step_context::StepContext;
@@ -175,6 +176,7 @@ fn trace_id(id: &str) -> Option<&str> {
     (!id.is_empty() && id.len() <= MAX_TRACE_ID_BYTES).then_some(id)
 }
 
+#[derive(Clone)]
 pub(crate) struct UnifiedExecContext {
     pub session: Arc<Session>,
     pub step_context: Arc<StepContext>,
@@ -256,6 +258,7 @@ impl ProcessStore {
 }
 
 pub(crate) struct UnifiedExecProcessManager {
+    pub(crate) startup_publications: TaskTracker,
     process_store: Mutex<ProcessStore>,
     /// Owns monitor processes from spawn until their durable ProcessEntry or
     /// monitor-task registration is committed. Failed checked termination also
@@ -268,6 +271,7 @@ pub(crate) struct UnifiedExecProcessManager {
 impl UnifiedExecProcessManager {
     pub(crate) fn new(max_write_stdin_yield_time_ms: u64) -> Self {
         Self {
+            startup_publications: TaskTracker::new(),
             process_store: Mutex::new(ProcessStore::default()),
             pending_monitor_processes: StdMutex::new(HashMap::new()),
             max_write_stdin_yield_time_ms: max_write_stdin_yield_time_ms
@@ -405,7 +409,6 @@ pub(crate) fn generate_chunk_id() -> String {
 }
 
 #[cfg(test)]
-#[cfg(unix)]
 #[path = "process_tests.rs"]
 mod process_tests;
 #[cfg(test)]

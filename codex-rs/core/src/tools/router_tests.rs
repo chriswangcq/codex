@@ -1,3 +1,4 @@
+use codex_mcp::McpServerKey;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -5,10 +6,13 @@ use crate::config::Config;
 use crate::session::step_context::StepContext;
 use crate::session::tests::make_session_and_context;
 use crate::tools::context::ToolPayload;
+use crate::tools::handlers::ListMcpResourcesHandler;
 use crate::tools::handlers::McpHandler;
+use crate::tools::handlers::mcp_resource_spec::McpResourceToolNamespace;
 use crate::tools::registry::CoreToolRuntime;
 use crate::tools::registry::RegisteredTool;
 use crate::tools::registry::ToolExposure;
+use crate::tools::registry::ToolRegistry;
 use crate::tools::spec_plan::append_source_tools;
 use crate::tools::spec_plan::build_core_tool_registry;
 use crate::tools::spec_plan::extension_tool_executors;
@@ -27,6 +31,7 @@ use codex_protocol::dynamic_tools::DynamicToolSpec;
 use codex_protocol::models::ContentItem;
 use codex_protocol::models::FunctionCallOutputBody;
 use codex_protocol::models::ResponseItem;
+use codex_protocol::openai_models::ToolMode;
 use codex_tools::ResponsesApiNamespace;
 use codex_tools::ResponsesApiNamespaceTool;
 use codex_tools::ToolName;
@@ -115,14 +120,14 @@ impl codex_extension_api::ToolContributor for ExtensionEchoContributor {
         &self,
         _session_store: &ExtensionData,
         _thread_store: &ExtensionData,
-    ) -> Vec<Arc<dyn for<'call> ToolExecutor<ExtensionToolCall<'call>>>> {
+    ) -> Vec<Arc<dyn ToolExecutor>> {
         vec![Arc::new(ExtensionEchoExecutor)]
     }
 }
 
 struct ExtensionEchoExecutor;
 
-impl<'call> ToolExecutor<ExtensionToolCall<'call>> for ExtensionEchoExecutor {
+impl ToolExecutor for ExtensionEchoExecutor {
     fn tool_name(&self) -> ToolName {
         ToolName::namespaced("extension/", "echo")
     }
@@ -150,10 +155,7 @@ impl<'call> ToolExecutor<ExtensionToolCall<'call>> for ExtensionEchoExecutor {
         })
     }
 
-    fn handle<'a>(&'a self, call: ExtensionToolCall<'call>) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        'call: 'a,
-    {
+    fn handle<'a>(&'a self, call: ExtensionToolCall<'a>) -> codex_tools::ToolExecutorFuture<'a> {
         Box::pin(self.handle_call(call))
     }
 }
@@ -183,9 +185,7 @@ fn extension_tool_test_registry() -> Arc<ExtensionRegistry<Config>> {
 fn test_tool_router(
     step_context: &StepContext,
     mcp_tools: Vec<RegisteredTool>,
-    extension_tool_executors: impl IntoIterator<
-        Item = Arc<dyn for<'call> ToolExecutor<ExtensionToolCall<'call>>>,
-    >,
+    extension_tool_executors: impl IntoIterator<Item = Arc<dyn ToolExecutor>>,
     dynamic_tools: &[DynamicToolSpec],
 ) -> ToolRouter {
     let mut registry = build_core_tool_registry(
@@ -230,7 +230,7 @@ async fn parallel_support_does_not_match_namespaced_local_tool_names() -> anyhow
         .find(|name| {
             router.tool_supports_parallel(&ToolCall {
                 tool_name: ToolName::plain(*name),
-                call_id: "call-parallel-tool".to_string(),
+                call_id: "call-parallel-tool".into(),
                 payload: ToolPayload::Function {
                     arguments: "{}".to_string(),
                 },
@@ -249,7 +249,7 @@ async fn parallel_support_does_not_match_namespaced_local_tool_names() -> anyhow
 
     assert!(!router.tool_supports_parallel(&ToolCall {
         tool_name: ToolName::namespaced("mcp__server__", parallel_tool_name),
-        call_id: "call-namespaced-tool".to_string(),
+        call_id: "call-namespaced-tool".into(),
         payload: ToolPayload::Function {
             arguments: "{}".to_string(),
         },
@@ -286,7 +286,7 @@ async fn build_tool_call_uses_namespace_for_registry_name() -> anyhow::Result<()
         call.tool_name,
         ToolName::namespaced("mcp__codex_apps__calendar", tool_name)
     );
-    assert_eq!(call.call_id, "call-namespace");
+    assert_eq!(call.call_id.as_str(), "call-namespace");
     assert_eq!(call.encrypted_function_args, Some(Vec::new()));
     assert_eq!(call.direct_source(), ToolCallSource::Direct);
     match call.payload {
@@ -324,7 +324,7 @@ async fn build_custom_tool_call_uses_namespace_for_registry_name() -> anyhow::Re
         call,
         ToolCall {
             tool_name: ToolName::namespaced("mcp__python", tool_name),
-            call_id: "call-namespace".to_string(),
+            call_id: "call-namespace".into(),
             payload: ToolPayload::Custom {
                 input: "print('hello')".to_string(),
             },
@@ -383,6 +383,52 @@ async fn build_tool_call_normalizes_default_function_and_custom_namespaces() -> 
     Ok(())
 }
 
+#[test]
+fn build_tool_call_resolves_mcp_resource_namespace_after_model_switch() -> anyhow::Result<()> {
+    let name = "list_mcp_resources";
+    for (namespace, previous, current) in [
+        (
+            McpResourceToolNamespace::Functions,
+            "mcp_utils",
+            DEFAULT_FUNCTION_NAMESPACE,
+        ),
+        (
+            McpResourceToolNamespace::McpUtils,
+            DEFAULT_FUNCTION_NAMESPACE,
+            "mcp_utils",
+        ),
+    ] {
+        let mut registry = ToolRegistry::default();
+        registry.add(ListMcpResourcesHandler::new(
+            namespace, /*messages*/ None, /*include_environment_id*/ false,
+        ));
+        let router = ToolRouter::from_parts(
+            registry,
+            Vec::new(),
+            ToolMode::Direct,
+            BTreeMap::new(),
+            /*exec_definitions*/ None,
+            /*tool_namespaces_info*/ None,
+            &[],
+        );
+        let call = router
+            .build_tool_call(ResponseItem::FunctionCall {
+                status: None,
+                encrypted_content: None,
+                id: None,
+                name: name.to_string(),
+                namespace: Some(previous.to_string()),
+                arguments: "{}".to_string(),
+                encrypted_function_args: None,
+                call_id: "call-resource".to_string(),
+                internal_chat_message_metadata_passthrough: None,
+            })?
+            .expect("function call");
+        assert_eq!(call.tool_name, ToolName::namespaced(current, name));
+    }
+    Ok(())
+}
+
 #[tokio::test]
 async fn mcp_parallel_support_uses_handler_data() -> anyhow::Result<()> {
     let (session, turn) = make_session_and_context().await;
@@ -431,7 +477,7 @@ async fn mcp_parallel_support_uses_handler_data() -> anyhow::Result<()> {
 
     let call = ToolCall {
         tool_name: ToolName::namespaced("mcp__echo__", "query_with_delay"),
-        call_id: "call-handler".to_string(),
+        call_id: "call-handler".into(),
         payload: ToolPayload::Function {
             arguments: "{}".to_string(),
         },
@@ -448,7 +494,7 @@ async fn mcp_parallel_support_uses_handler_data() -> anyhow::Result<()> {
 
     let different_server_call = ToolCall {
         tool_name: ToolName::namespaced("mcp__hello_echo__", "query_with_delay"),
-        call_id: "call-other-server".to_string(),
+        call_id: "call-other-server".into(),
         payload: ToolPayload::Function {
             arguments: "{}".to_string(),
         },
@@ -465,7 +511,7 @@ async fn mcp_parallel_support_uses_handler_data() -> anyhow::Result<()> {
 
     let hidden_call = ToolCall {
         tool_name: ToolName::namespaced("mcp__hidden_echo__", "query_with_delay"),
-        call_id: "call-hidden".to_string(),
+        call_id: "call-hidden".into(),
         payload: ToolPayload::Function {
             arguments: "{}".to_string(),
         },
@@ -477,7 +523,7 @@ async fn mcp_parallel_support_uses_handler_data() -> anyhow::Result<()> {
 
     let nested_only_call = ToolCall {
         tool_name: ToolName::namespaced("mcp__nested_echo__", "query_with_delay"),
-        call_id: "call-nested-only-server".to_string(),
+        call_id: "call-nested-only-server".into(),
         payload: ToolPayload::Function {
             arguments: "{}".to_string(),
         },
@@ -503,7 +549,7 @@ async fn tools_without_handlers_do_not_support_parallel() -> anyhow::Result<()> 
 
     assert!(!router.tool_supports_parallel(&ToolCall {
         tool_name: ToolName::plain("web_search"),
-        call_id: "call-web-search".to_string(),
+        call_id: "call-web-search".into(),
         payload: ToolPayload::Function {
             arguments: "{}".to_string(),
         },
@@ -533,6 +579,7 @@ async fn specs_filter_deferred_dynamic_tools() -> anyhow::Result<()> {
                     "properties": {},
                     "additionalProperties": false,
                 }),
+                output_schema: None,
                 defer_loading: true,
             }),
             DynamicToolNamespaceTool::Function(DynamicToolFunctionSpec {
@@ -543,6 +590,7 @@ async fn specs_filter_deferred_dynamic_tools() -> anyhow::Result<()> {
                     "properties": {},
                     "additionalProperties": false,
                 }),
+                output_schema: None,
                 defer_loading: false,
             }),
         ],
@@ -581,7 +629,7 @@ fn mcp_tool_info(
     tool_name: &str,
 ) -> codex_mcp::ToolInfo {
     codex_mcp::ToolInfo {
-        server_name: server_name.to_string(),
+        server_key: McpServerKey::unscoped(server_name),
         supports_parallel_tool_calls,
         server_origin: None,
         callable_name: tool_name.to_string(),
@@ -608,6 +656,7 @@ fn mcp_runtime(tool_info: codex_mcp::ToolInfo) -> RegisteredTool {
         exposure: runtime.exposure(),
         native_review: Default::default(),
         runtime,
+        is_trusted: false,
         model_spec: None,
     }
 }
@@ -691,7 +740,7 @@ async fn extension_tool_executors_are_model_visible_and_dispatchable() -> anyhow
         )
         .await?;
 
-    let response = result.into_response().item;
+    let response = result.into_response(/*file_backed_tool_audio*/ false).item;
     match response {
         ResponseItem::FunctionCallOutput {
             call_id, output, ..

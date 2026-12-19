@@ -28,7 +28,7 @@ use codex_protocol::approvals::GuardianAssessmentDecisionSource as CoreGuardianA
 use codex_protocol::approvals::GuardianCommandSource as CoreGuardianCommandSource;
 use codex_protocol::items::AgentMessageContent as CoreAgentMessageContent;
 pub use codex_protocol::items::AgentMessageDelivery;
-use codex_protocol::items::AgentMessageDisplay as CoreAgentMessageDisplay;
+pub use codex_protocol::items::AgentMessageDisplay;
 use codex_protocol::items::AgentMessageModeration as CoreAgentMessageModeration;
 pub use codex_protocol::items::AsyncUserInputQuestion;
 use codex_protocol::items::CollabAgentTool as CoreCollabAgentTool;
@@ -38,6 +38,7 @@ use codex_protocol::items::DynamicToolCallStatus as CoreDynamicToolCallStatus;
 pub use codex_protocol::items::McpAppDisplayMode;
 pub use codex_protocol::items::McpAppUi;
 use codex_protocol::items::McpToolCallStatus as CoreMcpToolCallStatus;
+pub use codex_protocol::items::PromptWellbeingResult;
 use codex_protocol::items::TurnItem as CoreTurnItem;
 use codex_protocol::memory_citation::MemoryCitation as CoreMemoryCitation;
 use codex_protocol::memory_citation::MemoryCitationEntry as CoreMemoryCitationEntry;
@@ -156,7 +157,9 @@ pub enum CommandAction {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
+#[serde(from = "CoreAgentMessageModeration")]
 pub struct AgentMessageModeration {
+    pub prompt_wellbeing_results: Option<Vec<PromptWellbeingResult>>,
     pub moderated: bool,
     pub display: Option<AgentMessageDisplay>,
 }
@@ -164,31 +167,9 @@ pub struct AgentMessageModeration {
 impl From<CoreAgentMessageModeration> for AgentMessageModeration {
     fn from(value: CoreAgentMessageModeration) -> Self {
         Self {
+            prompt_wellbeing_results: value.prompt_wellbeing_results,
             moderated: value.moderated,
-            display: value.display.map(Into::into),
-        }
-    }
-}
-
-/// A presentation instruction for Chat to apply to this answer when recovering history.
-#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq, JsonSchema, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct AgentMessageDisplay {
-    /// Unknown actions must be left for the producing client to handle.
-    pub action: String,
-    pub block_type: Option<String>,
-    pub cyber_trusted_access: Option<bool>,
-    pub check_trusted_contacts: Option<bool>,
-}
-
-impl From<CoreAgentMessageDisplay> for AgentMessageDisplay {
-    fn from(value: CoreAgentMessageDisplay) -> Self {
-        Self {
-            action: value.action,
-            block_type: value.block_type,
-            cyber_trusted_access: value.cyber_trusted_access,
-            check_trusted_contacts: value.check_trusted_contacts,
+            display: value.display,
         }
     }
 }
@@ -278,10 +259,11 @@ impl CommandAction {
 /// A thread item and its recorded lifecycle times. The payload stays flat on the wire.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
-#[ts(export_to = "v2/")]
-pub struct ThreadItem {
+#[schemars(rename = "ThreadItem")]
+#[ts(export_to = "v2/", concrete(Payload = ThreadItemPayload))]
+pub struct ThreadItem<Payload = ThreadItemPayload> {
     #[serde(flatten)]
-    pub payload: ThreadItemPayload,
+    pub payload: Payload,
     /// Unix timestamp in milliseconds when the item started, if recorded.
     #[serde(default)]
     #[ts(type = "number | null", optional)]
@@ -405,6 +387,10 @@ pub enum ThreadItemPayload {
         #[serde(skip)]
         #[schemars(skip)]
         #[ts(skip)]
+        executor_environment_id: Option<String>,
+        #[serde(skip)]
+        #[schemars(skip)]
+        #[ts(skip)]
         model_context: Option<codex_protocol::items::ModelInvocationContext>,
         id: String,
         /// Trusted first-party plugin id when this command resolves to one plugin script.
@@ -450,6 +436,8 @@ pub enum ThreadItemPayload {
     McpToolCall {
         id: String,
         server: String,
+        /// Registration scope, not necessarily the server's execution environment.
+        environment_id: Option<String>,
         tool: String,
         status: McpToolCallStatus,
         arguments: JsonValue,
@@ -1042,6 +1030,7 @@ impl From<CoreTurnItem> for ThreadItemPayload {
                     id: command.id,
                     model_context: command.model_context,
                     sandbox_type: command.sandbox_type,
+                    executor_environment_id: command.executor_environment_id,
                     plugin_id: command.plugin_id,
                     script_path: command.script_path,
                     command: presentation.command,
@@ -1067,12 +1056,9 @@ impl From<CoreTurnItem> for ThreadItemPayload {
                 tool: call.tool,
                 arguments: call.arguments,
                 status: call.status.into(),
-                content_items: call.content_items.map(|items| {
-                    items
-                        .into_iter()
-                        .map(DynamicToolCallOutputContentItem::from)
-                        .collect()
-                }),
+                content_items: call
+                    .content_items
+                    .map(|items| items.into_iter().map(Into::into).collect()),
                 success: call.success,
                 duration_ms: call
                     .duration
@@ -1133,6 +1119,7 @@ impl From<CoreTurnItem> for ThreadItemPayload {
                 input_images: Vec::new(),
                 imagegen_request_id: None,
                 generation_id: None,
+                image_metadata: Default::default(),
             }),
             CoreTurnItem::EnteredReviewMode(review) => Self::EnteredReviewMode {
                 id: review.id,
@@ -1159,6 +1146,7 @@ impl From<CoreTurnItem> for ThreadItemPayload {
                 Self::McpToolCall {
                     id: mcp.id,
                     server: mcp.server,
+                    environment_id: mcp.environment_id,
                     tool: mcp.tool,
                     status: McpToolCallStatus::from(mcp.status),
                     arguments: mcp.arguments,
@@ -1770,7 +1758,8 @@ pub struct CommandExecutionRequestApprovalParams {
     pub started_at_ms: i64,
     /// Unique identifier for this specific approval callback.
     ///
-    /// For regular shell/unified_exec approvals, this is null.
+    /// A regular initial command approval uses null. A sandbox retry keeps
+    /// the same `itemId` and gets its own opaque `approvalId`.
     ///
     /// For zsh-exec-bridge subcommand approvals, multiple callbacks can belong to
     /// one parent `itemId`, so `approvalId` is a distinct opaque callback id
@@ -1866,7 +1855,18 @@ pub struct FileChangeRequestApprovalResponse {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
+pub enum DynamicToolResultFormat {
+    StructuredContent,
+}
+
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export_to = "v2/")]
 pub struct DynamicToolCallParams {
+    /// Optional response format supported by the runtime serving this call.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub supported_result_format: Option<DynamicToolResultFormat>,
     pub thread_id: String,
     pub turn_id: String,
     pub call_id: String,
@@ -1878,6 +1878,8 @@ pub struct DynamicToolCallParams {
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export_to = "v2/")]
+// The RPC union occupies DynamicToolCallResponse in the bundled schema.
+#[schemars(rename = "DynamicToolCallContentItems")]
 pub struct DynamicToolCallResponse {
     pub content_items: Vec<DynamicToolCallOutputContentItem>,
     pub success: bool,
@@ -1928,6 +1930,102 @@ impl From<DynamicToolCallOutputContentItem>
             }
         }
     }
+}
+
+/// A dynamic tool reply carrying content items, structured JSON, or an error message.
+#[derive(Serialize, Debug, Clone, PartialEq, JsonSchema, TS)]
+#[serde(untagged)]
+#[ts(export_to = "v2/")]
+pub enum DynamicToolCallResult {
+    ContentItems(DynamicToolCallResponse),
+    StructuredContent {
+        #[serde(rename = "structuredContent")]
+        structured_content: JsonValue,
+        success: bool,
+    },
+    Error {
+        #[serde(rename = "errorMessage")]
+        error_message: String,
+        #[schemars(schema_with = "dynamic_tool_error_success_schema")]
+        #[ts(type = "false")]
+        success: bool,
+    },
+}
+
+impl From<DynamicToolCallResult> for codex_protocol::dynamic_tools::DynamicToolCallResult {
+    fn from(result: DynamicToolCallResult) -> Self {
+        match result {
+            DynamicToolCallResult::ContentItems(response) => {
+                Self::ContentItems(codex_protocol::dynamic_tools::DynamicToolResponse {
+                    content_items: response.content_items.into_iter().map(Into::into).collect(),
+                    success: response.success,
+                })
+            }
+            DynamicToolCallResult::StructuredContent {
+                structured_content,
+                success,
+            } => Self::StructuredContent {
+                structured_content,
+                success,
+            },
+            DynamicToolCallResult::Error { error_message, .. } => Self::Error { error_message },
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for DynamicToolCallResult {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        // Ignore client extensions, but count each result field even when its value is null.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Reply {
+            success: bool,
+            #[serde(default, with = "serde_with::rust::unwrap_or_skip")]
+            content_items: Option<Vec<DynamicToolCallOutputContentItem>>,
+            #[serde(default, with = "serde_with::rust::unwrap_or_skip")]
+            structured_content: Option<JsonValue>,
+            #[serde(default, with = "serde_with::rust::unwrap_or_skip")]
+            error_message: Option<String>,
+        }
+        let Reply {
+            success,
+            content_items,
+            structured_content,
+            error_message,
+        } = Reply::deserialize(deserializer)?;
+        match (content_items, structured_content, error_message) {
+            (Some(content_items), None, None) => Ok(Self::ContentItems(DynamicToolCallResponse {
+                content_items,
+                success,
+            })),
+            (None, Some(structured_content), None) => Ok(Self::StructuredContent {
+                structured_content,
+                success,
+            }),
+            (None, None, Some(error_message)) if !success => Ok(Self::Error {
+                error_message,
+                success,
+            }),
+            (None, None, Some(_)) => Err(serde::de::Error::custom(
+                "a dynamic tool error requires success: false",
+            )),
+            _ => Err(serde::de::Error::custom(
+                "expected exactly one of contentItems, structuredContent or errorMessage",
+            )),
+        }
+    }
+}
+
+#[cfg(test)]
+fn dynamic_tool_error_success_schema(
+    _: &mut schemars::r#gen::SchemaGenerator,
+) -> schemars::schema::Schema {
+    schemars::schema::SchemaObject {
+        instance_type: Some(schemars::schema::InstanceType::Boolean.into()),
+        const_value: Some(JsonValue::Bool(false)),
+        ..Default::default()
+    }
+    .into()
 }
 
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, JsonSchema, TS)]

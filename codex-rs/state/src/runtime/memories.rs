@@ -228,6 +228,7 @@ FROM threads
         push_thread_filters(
             &mut builder,
             ThreadFilterOptions {
+                included_thread_ids: None,
                 archived_only: false,
                 allowed_sources,
                 model_providers: None,
@@ -545,7 +546,7 @@ WHERE so.thread_id = ? AND so.source_updated_at = ?
             }
         }
 
-        selected.sort_by_key(|entry| entry.thread_id.to_string());
+        selected.sort_by_cached_key(|entry| entry.thread_id.to_string());
 
         Ok(selected)
     }

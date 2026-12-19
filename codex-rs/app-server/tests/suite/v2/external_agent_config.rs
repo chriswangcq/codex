@@ -612,6 +612,7 @@ source = {:?}
         .send_thread_list_request(ThreadListParams {
             include_attached_threads: false,
             current_account_only: false,
+            included_thread_ids: None,
             excluded_thread_ids: None,
             attached_to_thread_id: None,
             originators: None,
@@ -871,14 +872,32 @@ async fn external_agent_config_records_externally_completed_import_history() -> 
     Ok(())
 }
 
-#[tokio::test]
-async fn external_agent_memory_import_requires_feature_config() -> Result<()> {
-    let codex_home = TempDir::new()?;
-    let source_home = external_agent_home(codex_home.path());
-    let source_memory = source_home.join("projects/project-a/memory");
+fn write_project_memory(source_project: &Path, project_cwd: &Path) -> Result<()> {
+    let source_memory = source_project.join("memory");
     std::fs::create_dir_all(&source_memory)?;
-    let source_file = source_memory.join("MEMORY.md");
-    std::fs::write(&source_file, "project A memory")?;
+    std::fs::write(source_memory.join("MEMORY.md"), "project A memory")?;
+    std::fs::write(
+        source_project.join("session.jsonl"),
+        serde_json::json!({
+            "type": "user",
+            "cwd": project_cwd,
+            "timestamp": "2026-07-13T00:00:00Z",
+            "message": { "content": "remember this" },
+        })
+        .to_string(),
+    )?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn external_agent_memory_import_respects_explicit_opt_out() -> Result<()> {
+    let codex_home = TempDir::new()?;
+    let source_project = external_agent_home(codex_home.path()).join("projects/project-a");
+    write_project_memory(&source_project, codex_home.path())?;
+    std::fs::write(
+        codex_home.path().join("config.toml"),
+        "[features]\nexternal_agent_memory_import = false\n",
+    )?;
     let home_dir = codex_home.path().display().to_string();
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
@@ -895,7 +914,12 @@ async fn external_agent_memory_import_requires_feature_config() -> Result<()> {
         .await?;
     let detected: ExternalAgentConfigDetectResponse =
         timeout(DEFAULT_TIMEOUT, mcp.read_response(request_id)).await??;
-    assert_eq!(detected.items, Vec::new());
+    assert!(
+        !detected
+            .items
+            .iter()
+            .any(|item| item.item_type == ExternalAgentConfigMigrationItemType::Memory)
+    );
 
     let request_id = mcp
         .send_raw_request(
@@ -988,24 +1012,13 @@ async fn external_agent_config_detects_and_imports_project_memory_files(
     let codex_home = TempDir::new()?;
     let source_home = external_agent_home(codex_home.path());
     let source_project = source_home.join("projects/project-a");
-    let source_memory = source_project.join("memory");
     let project_cwd = codex_home.path().join("project-a");
-    std::fs::create_dir_all(&source_memory)?;
     std::fs::create_dir_all(&project_cwd)?;
     let project_cwd = std::fs::canonicalize(project_cwd)?;
-    let source_file = source_memory.join("MEMORY.md");
-    let source_topic = source_memory.join("release-process.md");
-    std::fs::write(&source_file, "project A memory")?;
-    std::fs::write(&source_topic, "project A release process")?;
+    write_project_memory(&source_project, &project_cwd)?;
     std::fs::write(
-        source_project.join("session.jsonl"),
-        serde_json::json!({
-            "type": "user",
-            "cwd": &project_cwd,
-            "timestamp": "2026-07-13T00:00:00Z",
-            "message": { "content": "remember this" },
-        })
-        .to_string(),
+        source_project.join("memory/release-process.md"),
+        "project A release process",
     )?;
     if legacy_workspace {
         std::fs::create_dir_all(codex_home.path().join("memories"))?;
@@ -1015,7 +1028,7 @@ async fn external_agent_config_detects_and_imports_project_memory_files(
     std::fs::write(unscoped_memory.join("MEMORY.md"), "memory without a cwd")?;
     std::fs::write(
         codex_home.path().join("config.toml"),
-        format!("[features]\nexternal_agent_memory_import = true\n[memories]\n{memory_config}\n"),
+        format!("[memories]\n{memory_config}\n"),
     )?;
     let home_dir = codex_home.path().display().to_string();
     let mut mcp = TestAppServer::builder()
@@ -1918,7 +1931,39 @@ async fn external_agent_config_import_sends_completion_notification_after_pendin
 async fn external_agent_config_import_creates_session_rollouts() -> Result<()> {
     let server = create_mock_responses_server_repeating_assistant("follow-up answer").await;
     let codex_home = TempDir::new()?;
-    MockResponsesConfig::new(&server.uri()).write(codex_home.path())?;
+    let url = server.uri();
+    let instructions = "Instructions from the destination provider.";
+    let mut model = codex_models_manager::model_info::model_info_from_slug("mock-model");
+    model.visibility = codex_protocol::openai_models::ModelVisibility::List;
+    model.model_messages = Some(codex_protocol::openai_models::ModelMessages {
+        instructions_template: Some(instructions.into()),
+        ..Default::default()
+    });
+    wiremock::Mock::given(wiremock::matchers::method("GET"))
+        .and(wiremock::matchers::path("/v1/models"))
+        .and(wiremock::matchers::header(
+            "originator",
+            "codex_work_desktop",
+        ))
+        .respond_with(
+            wiremock::ResponseTemplate::new(200)
+                .set_body_json(serde_json::json!({"models": [model]})),
+        )
+        // The responses fixture also registers a default empty catalog.
+        .with_priority(1)
+        .mount(&server)
+        .await;
+    MockResponsesConfig::new(&url)
+        .enable_feature(codex_features::Feature::ApiKeyModelDiscovery)
+        .with_extra_config(&format!(
+            r#"[model_providers.destination]
+name = "Destination"
+base_url = "{url}/v1"
+model_catalog_url = "{url}/v1/models"
+http_headers = {{ originator = "unscoped-test" }}
+env_key = "TEST_CATALOG_KEY""#
+        ))
+        .write(codex_home.path())?;
     let project_root = codex_home.path().join("repo");
     let source_created_at_text = "2024-01-02T03:04:05Z";
     let source_updated_at_text = "2024-03-01T04:05:06Z";
@@ -1979,9 +2024,39 @@ async fn external_agent_config_import_creates_session_rollouts() -> Result<()> {
     let mut mcp = TestAppServer::builder()
         .with_codex_home(codex_home.path())
         .without_auto_env()
-        .with_env_overrides(&[("HOME", Some(home_dir.as_str()))])
-        .build_initialized_with_timeout(DEFAULT_TIMEOUT)
+        .with_env_overrides(&[
+            ("HOME", Some(home_dir.as_str())),
+            ("TEST_CATALOG_KEY", Some("test-key")),
+        ])
+        .build()
         .await?;
+
+    mcp.initialize_with_client_info(codex_app_server_protocol::ClientInfo {
+        name: "codex_work_desktop".into(),
+        title: None,
+        version: "0.1.0".into(),
+    })
+    .await?;
+    let id = mcp
+        .send_raw_request(
+            "modelProvider/default/set",
+            Some(serde_json::json!({"providerId": "destination"})),
+        )
+        .await?;
+    let write: codex_app_server_protocol::ConfigWriteResponse = mcp.read_response(id).await?;
+    assert_eq!(write.status, codex_app_server_protocol::WriteStatus::Ok);
+    // Warm the partition the imported chat will use on resume.
+    let id = mcp
+        .send_thread_start_request(codex_app_server_protocol::ThreadStartParams {
+            ephemeral: Some(true),
+            ..Default::default()
+        })
+        .await?;
+    let started: codex_app_server_protocol::ThreadStartResponse = mcp.read_response(id).await?;
+    assert_eq!(
+        started.thread.originator.as_deref(),
+        Some("codex_work_desktop")
+    );
 
     let request_id = mcp
         .send_raw_request(
@@ -2070,6 +2145,7 @@ async fn external_agent_config_import_creates_session_rollouts() -> Result<()> {
         .send_thread_list_request(ThreadListParams {
             include_attached_threads: false,
             current_account_only: false,
+            included_thread_ids: None,
             excluded_thread_ids: None,
             attached_to_thread_id: None,
             originators: None,
@@ -2077,7 +2153,7 @@ async fn external_agent_config_import_creates_session_rollouts() -> Result<()> {
             limit: None,
             sort_key: None,
             sort_direction: None,
-            model_providers: None,
+            model_providers: Some(vec!["destination".into()]),
             source_kinds: None,
             archived: None,
             section_id: None,
@@ -2097,6 +2173,18 @@ async fn external_agent_config_import_creates_session_rollouts() -> Result<()> {
         .expect("expected imported thread")
         .clone();
     assert_eq!(imported_thread_id, thread.id.to_string());
+    assert_eq!(thread.model_provider, "destination");
+    let meta =
+        codex_rollout::read_session_meta_line(thread.path.as_deref().expect("imported rollout"))
+            .await?;
+    assert_eq!(meta.meta.originator, "codex_work_desktop");
+    assert_eq!(
+        meta.meta
+            .base_instructions
+            .expect("imported instructions")
+            .text,
+        instructions
+    );
     assert_eq!(thread.preview, control_request);
     assert_eq!(thread.name.as_deref(), Some("Fix auth flow"));
     assert_eq!(thread.created_at, source_created_at);
@@ -2266,6 +2354,7 @@ required = true
         .send_thread_list_request(ThreadListParams {
             include_attached_threads: false,
             current_account_only: false,
+            included_thread_ids: None,
             excluded_thread_ids: None,
             attached_to_thread_id: None,
             originators: None,
@@ -2356,6 +2445,7 @@ async fn external_agent_config_import_accepts_detected_session_payload_after_res
         .send_thread_list_request(ThreadListParams {
             include_attached_threads: false,
             current_account_only: false,
+            included_thread_ids: None,
             excluded_thread_ids: None,
             attached_to_thread_id: None,
             originators: None,
@@ -2443,6 +2533,7 @@ async fn external_agent_config_import_skips_already_imported_session_versions() 
         .send_thread_list_request(ThreadListParams {
             include_attached_threads: false,
             current_account_only: false,
+            included_thread_ids: None,
             excluded_thread_ids: None,
             attached_to_thread_id: None,
             originators: None,
@@ -2526,15 +2617,12 @@ async fn external_agent_config_import_returns_before_background_session_import_f
         timeout(Duration::from_secs(5), mcp.read_response(request_id)).await??;
     let import_id = assert_import_response(response);
 
-    assert!(
-        timeout(
-            Duration::from_millis(200),
-            mcp.read_stream_until_notification_message("externalAgentConfig/import/completed")
-        )
-        .await
-        .is_err(),
-        "session import completed before the blocked background import was unblocked"
-    );
+    // The background session import is still blocked.
+    mcp.assert_no_notification(
+        "externalAgentConfig/import/completed",
+        Duration::from_millis(200),
+    )
+    .await?;
 
     let duplicate_request_id = mcp
         .send_raw_request(
@@ -2576,6 +2664,7 @@ async fn external_agent_config_import_returns_before_background_session_import_f
         .send_thread_list_request(ThreadListParams {
             include_attached_threads: false,
             current_account_only: false,
+            included_thread_ids: None,
             excluded_thread_ids: None,
             attached_to_thread_id: None,
             originators: None,
@@ -2697,6 +2786,7 @@ async fn external_agent_config_import_compacts_huge_session_before_first_follow_
         .send_thread_list_request(ThreadListParams {
             include_attached_threads: false,
             current_account_only: false,
+            included_thread_ids: None,
             excluded_thread_ids: None,
             attached_to_thread_id: None,
             originators: None,

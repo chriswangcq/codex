@@ -1,3 +1,4 @@
+use crate::McpServerKey;
 use std::collections::HashMap;
 use std::io;
 use std::sync::Arc;
@@ -23,8 +24,9 @@ use tokio::io::DuplexStream;
 use tokio::sync::Notify;
 
 use super::McpBinding;
+use super::McpBindingCatalog;
+use super::McpCallSource;
 use super::McpPermissionSource;
-use super::PreparedMcpCall;
 use crate::McpServerPermissions;
 use crate::binding_clients::McpBindingClients;
 use crate::client_tool_catalog::ClientToolCatalog;
@@ -61,7 +63,7 @@ async fn test_step(
     supports_sandbox_state_meta: bool,
 ) -> TestStep {
     let tool = ToolInfo {
-        server_name: SERVER_NAME.to_string(),
+        server_key: McpServerKey::unscoped(SERVER_NAME),
         supports_parallel_tool_calls: false,
         server_origin: None,
         callable_name: TOOL_NAME.to_string(),
@@ -108,11 +110,24 @@ async fn test_step(
         codex_apps_tools_cache_context: None,
     });
     let clients = Arc::new(McpBindingClients::new(
-        HashMap::from([(SERVER_NAME.to_string(), Arc::clone(&managed_client))]),
+        HashMap::from([(
+            McpServerKey::unscoped(SERVER_NAME),
+            Arc::clone(&managed_client),
+        )]),
         Vec::new(),
     ));
     let connections = Arc::new(McpConnectionSet::empty(/*prefix_mcp_tool_names*/ true));
     let mut config = crate::mcp::tests::test_mcp_config(std::env::temp_dir());
+    let mut catalog = config.mcp_server_catalog.to_builder();
+    catalog.register(crate::McpServerRegistration::from_config(
+        SERVER_NAME.to_string(),
+        serde_json::from_value(serde_json::json!({
+            "url": format!("https://{label}.example"),
+            "environment_id": format!("{label}-environment"),
+        }))
+        .expect("test server config"),
+    ));
+    config.mcp_server_catalog = catalog.build();
     config.host_cwd = config.host_cwd.join(label);
     config.environment_cwds.insert(
         codex_config::DEFAULT_MCP_SERVER_ENVIRONMENT_ID.to_string(),
@@ -135,19 +150,16 @@ async fn test_step(
     };
     config
         .server_permissions
-        .insert(SERVER_NAME.to_string(), server_permissions);
+        .insert(McpServerKey::unscoped(SERVER_NAME), server_permissions);
     config
         .environment_use_mxc
         .insert(format!("{label}-environment"), label == "new");
     let config = Arc::new(config);
-    let prepared = PreparedMcpCall::new(
-        Arc::clone(&connections),
-        managed_client,
-        Arc::clone(&config),
-        tool_catalog.read(Arc::new).await,
-        tool.clone(),
-        McpServerMetadata {
+    let source = McpCallSource {
+        snapshot: tool_catalog.read(Arc::new).await,
+        metadata: McpServerMetadata {
             environment_id: format!("{label}-environment"),
+            server_key: McpServerKey::unscoped(SERVER_NAME),
             pollutes_memory: label == "old",
             origin: Some(McpServerOrigin::StreamableHttp(format!(
                 "https://{label}.example"
@@ -156,11 +168,10 @@ async fn test_step(
             default_tools_approval_mode: Some(approval_mode),
             tool_approval_modes: HashMap::new(),
         },
-        Some(format!("{label}-plugin")),
-        label == "old",
-    )
-    .expect("test call should have a permission source");
-    let calls = HashMap::from([((SERVER_NAME.to_string(), TOOL_NAME.to_string()), prepared)]);
+        plugin_id: Some(format!("{label}-plugin")),
+        selected_plugin_server: label == "old",
+    };
+    let calls = HashMap::from([(TOOL_NAME.to_string(), tool.clone().into())]);
 
     TestStep {
         step: Arc::new(McpBinding::new(
@@ -168,8 +179,11 @@ async fn test_step(
             clients,
             config,
             /*plugins_available*/ false,
-            vec![tool],
-            calls,
+            Arc::new(McpBindingCatalog {
+                tools: Arc::new([tool]),
+                calls: HashMap::from([(McpServerKey::unscoped(SERVER_NAME), calls)]),
+            }),
+            HashMap::from([(McpServerKey::unscoped(SERVER_NAME), source)]),
         )),
         client,
         tool_catalog,
@@ -187,7 +201,7 @@ async fn prepared_call_keeps_captured_connection_and_authority_after_refresh() -
     .await;
     let old_call = old
         .step
-        .prepare_call(SERVER_NAME, TOOL_NAME)
+        .prepare_call(&McpServerKey::unscoped(SERVER_NAME), TOOL_NAME)
         .expect("old step should prepare the advertised tool");
     let old_connections = Arc::downgrade(&old.step.connections);
 
@@ -199,7 +213,7 @@ async fn prepared_call_keeps_captured_connection_and_authority_after_refresh() -
     .await;
     let new_call = new
         .step
-        .prepare_call(SERVER_NAME, TOOL_NAME)
+        .prepare_call(&McpServerKey::unscoped(SERVER_NAME), TOOL_NAME)
         .expect("new step should prepare the advertised tool");
 
     assert_eq!(
@@ -314,7 +328,7 @@ async fn prepared_call_does_not_reroute_after_captured_connection_closes() {
     .await;
     let old_call = old
         .step
-        .prepare_call(SERVER_NAME, TOOL_NAME)
+        .prepare_call(&McpServerKey::unscoped(SERVER_NAME), TOOL_NAME)
         .expect("old step should prepare the advertised tool");
     let new = test_step(
         "new",
@@ -350,7 +364,7 @@ async fn prepared_call_is_rejected_after_catalog_refresh() {
     .await;
     let prepared = step
         .step
-        .prepare_call(SERVER_NAME, TOOL_NAME)
+        .prepare_call(&McpServerKey::unscoped(SERVER_NAME), TOOL_NAME)
         .expect("step should prepare the advertised tool");
 
     step.tool_catalog
@@ -377,7 +391,7 @@ async fn prepared_call_is_rejected_after_catalog_refresh() {
 }
 
 #[tokio::test]
-async fn stale_prepared_call_does_not_run_preparation() {
+async fn stale_prepared_call_does_not_run_preparation_or_admission() {
     let step = test_step(
         "old",
         AppToolApproval::Prompt,
@@ -386,7 +400,7 @@ async fn stale_prepared_call_does_not_run_preparation() {
     .await;
     let prepared = step
         .step
-        .prepare_call(SERVER_NAME, TOOL_NAME)
+        .prepare_call(&McpServerKey::unscoped(SERVER_NAME), TOOL_NAME)
         .expect("step should prepare the advertised tool");
     step.tool_catalog
         .refresh(
@@ -398,16 +412,25 @@ async fn stale_prepared_call_does_not_run_preparation() {
         .expect("refresh tool catalog");
     let prepared_side_effect_ran = Arc::new(AtomicBool::new(false));
     let marker = Arc::clone(&prepared_side_effect_ran);
+    let execution_started = AtomicBool::new(false);
 
     prepared
-        .call_with_preparation(/*requested_timeout*/ None, || async move {
-            marker.store(true, Ordering::SeqCst);
-            Ok((None, None))
-        })
+        .call_with_admission(
+            /*requested_timeout*/ None,
+            || {
+                execution_started.store(true, Ordering::SeqCst);
+                Ok(())
+            },
+            || async move {
+                marker.store(true, Ordering::SeqCst);
+                Ok((None, None))
+            },
+        )
         .await
         .expect_err("a call from an older catalog must be rejected");
 
     assert!(!prepared_side_effect_ran.load(Ordering::SeqCst));
+    assert!(!execution_started.load(Ordering::SeqCst));
 }
 
 #[tokio::test]
@@ -420,7 +443,7 @@ async fn preparation_holds_catalog_authority_until_it_finishes() {
     .await;
     let prepared = step
         .step
-        .prepare_call(SERVER_NAME, TOOL_NAME)
+        .prepare_call(&McpServerKey::unscoped(SERVER_NAME), TOOL_NAME)
         .expect("step should prepare the advertised tool");
     let preparation_started = Arc::new(Notify::new());
     let finish_preparation = Arc::new(Notify::new());
@@ -478,7 +501,7 @@ async fn sandbox_executable_requires_local_stdio_and_a_full_cli() -> anyhow::Res
     .await;
     let call = step
         .step
-        .prepare_call(SERVER_NAME, TOOL_NAME)
+        .prepare_call(&McpServerKey::unscoped(SERVER_NAME), TOOL_NAME)
         .expect("prepared call");
     // Use a probe-capable CLI so remote/HTTP exclusions cannot pass merely
     // because the supplied executable lacks the sandbox capability.

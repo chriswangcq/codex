@@ -1,3 +1,5 @@
+#![cfg(test)]
+
 use super::process::MonitorOutputChunk;
 use super::process::OutputBuffers;
 use super::process::OutputDrainPolicy;
@@ -5,6 +7,7 @@ use super::process::OutputHandles;
 use super::process::UnifiedExecProcess;
 use super::process::monitor_capture_channel;
 use crate::unified_exec::UnifiedExecError;
+use codex_exec_server::ExecOutputStream;
 use codex_exec_server::ExecProcess;
 use codex_exec_server::ExecProcessEventReceiver;
 use codex_exec_server::ExecProcessFuture;
@@ -28,6 +31,12 @@ use tokio::sync::mpsc;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Cleanup {
+    Terminate,
+    AbandonStart,
+}
+
 struct MockExecProcess {
     process_id: ProcessId,
     write_response: WriteResponse,
@@ -35,6 +44,7 @@ struct MockExecProcess {
     terminate_error: Option<String>,
     terminate_never: bool,
     wake_tx: watch::Sender<u64>,
+    cleanup: mpsc::UnboundedSender<Cleanup>,
 }
 
 impl MockExecProcess {
@@ -59,6 +69,7 @@ impl MockExecProcess {
         if self.terminate_never {
             std::future::pending::<()>().await;
         }
+        let _ = self.cleanup.send(Cleanup::Terminate);
         if let Some(message) = &self.terminate_error {
             return Err(ExecServerError::Protocol(message.clone()));
         }
@@ -103,14 +114,19 @@ impl ExecProcess for MockExecProcess {
     fn force_terminate(&self) -> ExecProcessFuture<'_, ()> {
         ExecProcess::terminate(self)
     }
+
+    fn abandon_start(self: Arc<Self>) {
+        let _ = self.cleanup.send(Cleanup::AbandonStart);
+    }
 }
 
-pub(super) async fn remote_process(
+fn remote_start(
     write_status: WriteStatus,
     terminate_error: Option<String>,
     sandbox_type: impl Into<Option<codex_sandboxing::SandboxType>>,
-) -> UnifiedExecProcess {
+) -> (StartedExecProcess, mpsc::UnboundedReceiver<Cleanup>) {
     let (wake_tx, _wake_rx) = watch::channel(0);
+    let (cleanup, observed) = mpsc::unbounded_channel();
     let started = StartedExecProcess {
         process: Arc::new(MockExecProcess {
             process_id: "test-process".to_string().into(),
@@ -121,18 +137,74 @@ pub(super) async fn remote_process(
             terminate_error,
             terminate_never: false,
             wake_tx,
+            cleanup,
         }),
         sandbox_type: sandbox_type.into(),
     };
 
-    UnifiedExecProcess::from_exec_server_started(
+    (started, observed)
+}
+
+pub(super) async fn remote_process(
+    write_status: WriteStatus,
+    terminate_error: Option<String>,
+    sandbox_type: impl Into<Option<codex_sandboxing::SandboxType>>,
+) -> UnifiedExecProcess {
+    remote_process_with_cleanup(write_status, terminate_error, sandbox_type)
+        .await
+        .0
+}
+
+pub(super) async fn remote_process_with_cleanup(
+    write_status: WriteStatus,
+    terminate_error: Option<String>,
+    sandbox_type: impl Into<Option<codex_sandboxing::SandboxType>>,
+) -> (UnifiedExecProcess, mpsc::UnboundedReceiver<Cleanup>) {
+    let (started, observed) = remote_start(write_status, terminate_error, sandbox_type);
+    let process = UnifiedExecProcess::from_exec_server_started(
         started,
         OutputDrainPolicy::WaitForOutputClosure,
         /*capture_monitor_output*/ false,
     )
+    .check_for_early_sandbox_denial()
     .await
-    .expect("remote process should start")
+    .expect("remote process should start");
+    (process, observed)
 }
+
+#[tokio::test]
+async fn dropping_remote_start_during_exit_grace_abandons_it_once() {
+    let (started, mut observed) = remote_start(
+        WriteStatus::Accepted,
+        /*terminate_error*/ None,
+        /*sandbox_type*/ None,
+    );
+    let process = UnifiedExecProcess::from_exec_server_started(
+        started,
+        OutputDrainPolicy::WaitForOutputClosure,
+        /*capture_monitor_output*/ false,
+    );
+    let mut starting = Box::pin(process.check_for_early_sandbox_denial());
+    assert!(futures::poll!(&mut starting).is_pending());
+    drop(starting);
+
+    assert_eq!(observed.recv().await, Some(Cleanup::AbandonStart));
+    assert_eq!(observed.recv().await, None);
+}
+
+#[tokio::test(start_paused = true)]
+async fn dropping_explicitly_abandoned_remote_start_does_not_clean_up_twice() {
+    let (process, mut observed) = remote_process_with_cleanup(
+        WriteStatus::Accepted,
+        /*terminate_error*/ None,
+        /*sandbox_type*/ None,
+    )
+    .await;
+    process.abandon_start();
+    assert_eq!(observed.try_recv(), Ok(Cleanup::AbandonStart));
+
+    drop(process);
+    assert_eq!(observed.recv().await, None);
 
 pub(crate) async fn completed_monitor_process_for_test()
 -> (Arc<UnifiedExecProcess>, OutputHandles, Arc<AtomicUsize>) {
@@ -160,13 +232,9 @@ pub(crate) async fn completed_monitor_process_for_test()
         tty: false,
     });
     let process = Arc::new(
-        UnifiedExecProcess::from_spawned(
-            spawned,
+        UnifiedExecProcess::from_spawned(spawned,
             codex_sandboxing::SandboxType::None,
-            /*capture_monitor_output*/ true,
-        )
-        .await
-        .expect("completed monitor process should start"),
+            /*capture_monitor_output*/ true,),
     );
     let output = process.output_handles().clone();
     (process, output, termination_attempts)
@@ -186,6 +254,7 @@ pub(crate) async fn blocking_terminate_remote_process(
             terminate_error: None,
             terminate_never: true,
             wake_tx,
+            cleanup: mpsc::unbounded_channel().0,
         }),
         sandbox_type: Some(codex_sandboxing::SandboxType::None),
     };
@@ -195,6 +264,7 @@ pub(crate) async fn blocking_terminate_remote_process(
         OutputDrainPolicy::WaitForOutputClosure,
         capture_monitor_output,
     )
+    .check_for_early_sandbox_denial()
     .await
     .expect("remote process should start")
 }
@@ -221,6 +291,7 @@ async fn remote_final_drain_preserves_monitor_capture_until_output_closes() {
                 terminate_error: None,
                 terminate_never: false,
                 wake_tx,
+                cleanup: mpsc::unbounded_channel().0,
             }),
             sandbox_type: Some(codex_sandboxing::SandboxType::None),
         };
@@ -229,6 +300,7 @@ async fn remote_final_drain_preserves_monitor_capture_until_output_closes() {
             OutputDrainPolicy::WaitForOutputClosure,
             capture_monitor_output,
         )
+        .check_for_early_sandbox_denial()
         .await
         .expect("remote process should start");
 
@@ -253,11 +325,12 @@ async fn remote_final_drain_preserves_monitor_capture_until_output_closes() {
         } else {
             tokio::time::timeout(tokio::time::Duration::from_secs(10), async {
                 while !process.output_task_finished() {
-                    process
-                        .output_handles()
-                        .output_closed_notify
-                        .notified()
-                        .await;
+                    let _ = tokio::time::timeout(
+                        tokio::time::Duration::from_millis(10),
+                        process.output_handles().output_closed.cancelled(),
+                    )
+                    .await;
+                    tokio::task::yield_now().await;
                 }
             })
             .await
@@ -306,19 +379,30 @@ async fn remote_write_closed_stdin_marks_process_exited() {
 #[tokio::test]
 async fn fail_and_terminate_preserves_failure_message() {
     let process = remote_process(
-        WriteStatus::Accepted,
+        WriteStatus::StdinClosed,
         /*terminate_error*/ None,
         codex_sandboxing::SandboxType::None,
     )
     .await;
 
     process.fail_and_terminate("network denied".to_string());
+    assert!(matches!(
+        process.write(b"hello").await,
+        Err(UnifiedExecError::WriteToStdin)
+    ));
+    process
+        .terminate_confirmed()
+        .await
+        .expect("terminate should succeed");
     process.fail_and_terminate("second failure".to_string());
 
-    assert!(process.has_exited());
     assert_eq!(
-        process.failure_message(),
-        Some("network denied".to_string())
+        (
+            process.has_exited(),
+            process.exit_code(),
+            process.failure_message()
+        ),
+        (true, None, Some("network denied".to_string()))
     );
     let error = process
         .terminate_confirmed()
@@ -327,6 +411,81 @@ async fn fail_and_terminate_preserves_failure_message() {
     assert!(error.to_string().contains("network denied"));
 }
 
+#[test_case::test_case(WriteStatus::UnknownProcess, 7; "unknown_process")]
+#[test_case::test_case(WriteStatus::StdinClosed, 7; "closed_stdin")]
+#[test_case::test_case(WriteStatus::StdinClosed, 0; "explicit_denial_with_zero_exit_code")]
+#[tokio::test(start_paused = true)]
+async fn remote_lifecycle_updates_preserve_recovered_exit_state(
+    write_status: WriteStatus,
+    exit_code: i32,
+) {
+    let (wake_tx, _wake_rx) = watch::channel(0);
+    let process = UnifiedExecProcess::from_exec_server_started(
+        StartedExecProcess {
+            process: Arc::new(MockExecProcess {
+                process_id: "test-process".to_string().into(),
+                write_response: WriteResponse {
+                    status: write_status,
+                },
+                read_responses: Mutex::new(VecDeque::from([ReadResponse {
+                    chunks: Vec::new(),
+                    next_seq: 1,
+                    exited: true,
+                    exit_code: Some(exit_code),
+                    closed: true,
+                    failure: None,
+                    sandbox_denied: true,
+                }])),
+                terminate_error: None,
+                wake_tx,
+                cleanup: mpsc::unbounded_channel().0,
+            }),
+            sandbox_type: Some(codex_sandboxing::SandboxType::None),
+        },
+        OutputDrainPolicy::WaitForOutputClosure,
+        /*capture_monitor_output*/ false,
+    )
+    .check_for_early_sandbox_denial()
+    .await
+    .expect("remote process should start");
+
+    // A rejected write first reports exit without a status. The final read then
+    // recovers the executor's actual exit code and sandbox-denial classification.
+    process.output_handles().collection_finished.cancel();
+    assert!(matches!(
+        process.write(b"hello").await,
+        Err(UnifiedExecError::WriteToStdin)
+    ));
+    process.output_handles().output_closed.cancelled().await;
+
+    assert!(matches!(
+        process.write(b"hello").await,
+        Err(UnifiedExecError::WriteToStdin)
+    ));
+    process.fail_and_terminate("network denied".to_string());
+    process
+        .terminate_confirmed()
+        .await
+        .expect("terminate should succeed");
+
+    assert_eq!(
+        (
+            process.has_exited(),
+            process.exit_code(),
+            process.failure_message()
+        ),
+        (true, Some(exit_code), Some("network denied".to_string()))
+    );
+    assert!(matches!(
+        process
+            .check_for_sandbox_denial_with_text("unrelated output")
+            .await,
+        Err(UnifiedExecError::SandboxDenied { .. })
+    ));
+}
+
+#[tokio::test]
+async fn remote_terminate_confirmed_updates_state_on_success_only() {
 #[tokio::test(start_paused = true)]
 async fn remote_terminate_confirmed_requires_lifecycle_confirmation_after_ack() {
     let process = remote_process(
@@ -404,13 +563,9 @@ async fn local_terminate_confirmed_waits_for_observed_driver_exit() {
         #[cfg(windows)]
         tty: false,
     });
-    let process = UnifiedExecProcess::from_spawned(
-        spawned,
+    let process = UnifiedExecProcess::from_spawned(spawned,
         codex_sandboxing::SandboxType::None,
-        /*capture_monitor_output*/ false,
-    )
-    .await
-    .expect("local process should start");
+        /*capture_monitor_output*/ false,);
 
     process
         .terminate_confirmed()
@@ -454,13 +609,9 @@ async fn local_terminate_confirmed_retries_when_root_exited_but_output_stayed_op
         #[cfg(windows)]
         tty: false,
     });
-    let process = UnifiedExecProcess::from_spawned(
-        spawned,
+    let process = UnifiedExecProcess::from_spawned(spawned,
         codex_sandboxing::SandboxType::None,
-        /*capture_monitor_output*/ true,
-    )
-    .await
-    .expect("local process should start");
+        /*capture_monitor_output*/ true,);
     let mut capture_rx = process
         .output_handles()
         .take_monitor_capture()
@@ -479,8 +630,7 @@ async fn local_terminate_confirmed_retries_when_root_exited_but_output_stayed_op
     assert!(
         !process
             .output_handles()
-            .output_closed
-            .load(Ordering::Acquire)
+            .output_closed.is_cancelled()
     );
     assert_eq!(process.exit_code(), Some(0));
 
@@ -493,8 +643,7 @@ async fn local_terminate_confirmed_retries_when_root_exited_but_output_stayed_op
     assert!(
         process
             .output_handles()
-            .output_closed
-            .load(Ordering::Acquire)
+            .output_closed.is_cancelled()
     );
     while capture_rx.recv().await.is_some() {}
 }
@@ -520,13 +669,9 @@ async fn local_terminate_confirmed_times_out_without_faking_exit_and_can_retry()
         #[cfg(windows)]
         tty: false,
     });
-    let process = UnifiedExecProcess::from_spawned(
-        spawned,
+    let process = UnifiedExecProcess::from_spawned(spawned,
         codex_sandboxing::SandboxType::None,
-        /*capture_monitor_output*/ false,
-    )
-    .await
-    .expect("local process should start");
+        /*capture_monitor_output*/ false,);
 
     for expected_attempts in 1..=2 {
         let err = process
@@ -601,8 +746,7 @@ async fn terminate_confirmed_kills_descendant_after_shell_exit_and_closes_output
                     spawned,
                     codex_sandboxing::SandboxType::None,
                     /*capture_monitor_output*/ true,
-                )
-                .await?,
+                ),
                 None,
             )
         }
@@ -636,6 +780,7 @@ async fn terminate_confirmed_kills_descendant_after_shell_exit_and_closes_output
                     OutputDrainPolicy::BoundedAfterExit,
                     /*capture_monitor_output*/ true,
                 )
+                .check_for_early_sandbox_denial()
                 .await?,
                 Some(executor_process),
             )
@@ -667,10 +812,7 @@ async fn terminate_confirmed_kills_descendant_after_shell_exit_and_closes_output
     .map_err(|_| anyhow::anyhow!("timed out waiting for shell root exit"))?;
     assert!(unix_process_exists(background_pid)?);
     assert!(
-        !process
-            .output_handles()
-            .output_closed
-            .load(Ordering::Acquire),
+        !process.output_handles().output_closed.is_cancelled(),
         "the descendant should still hold the output pipes open"
     );
 
@@ -678,10 +820,7 @@ async fn terminate_confirmed_kills_descendant_after_shell_exit_and_closes_output
         executor_process.terminate().await?;
         assert!(unix_process_exists(background_pid)?);
         assert!(
-            !process
-                .output_handles()
-                .output_closed
-                .load(Ordering::Acquire),
+        !process.output_handles().output_closed.is_cancelled(),
             "regular executor termination preserves post-root-exit descendants"
         );
     }
@@ -691,8 +830,7 @@ async fn terminate_confirmed_kills_descendant_after_shell_exit_and_closes_output
     assert!(
         process
             .output_handles()
-            .output_closed
-            .load(Ordering::Acquire)
+            .output_closed.is_cancelled()
     );
     tokio::time::timeout(tokio::time::Duration::from_secs(1), async {
         while capture_rx.recv().await.is_some() {}
@@ -775,6 +913,7 @@ async fn monitor_capture_reports_retained_output_gap_from_default_local_exec_bac
         OutputDrainPolicy::BoundedAfterExit,
         /*capture_monitor_output*/ true,
     )
+    .check_for_early_sandbox_denial()
     .await?;
     let mut capture = process
         .output_handles()
@@ -839,8 +978,7 @@ async fn monitor_capture_is_lossless_and_marks_stdout_beyond_head_tail_capacity(
         output_notify: Arc::new(Notify::new()),
         monitor_capture: Arc::new(std::sync::Mutex::new(Some(capture_tx))),
         monitor_capture_rx: Arc::new(std::sync::Mutex::new(None)),
-        output_closed: Arc::new(AtomicBool::new(false)),
-        output_closed_notify: Arc::new(Notify::new()),
+        output_closed: CancellationToken::new(),
         cancellation_token: CancellationToken::new(),
         drain_policy: OutputDrainPolicy::BoundedAfterExit,
         collection_finished: CancellationToken::new(),
@@ -911,15 +1049,14 @@ async fn monitor_capture_is_lossless_and_marks_stdout_beyond_head_tail_capacity(
 async fn local_capture_waits_for_reader_completion_after_channels_close() {
     for outcome in [Some(true), Some(false), None] {
         let (capture_tx, mut capture_rx) = monitor_capture_channel(1);
-        let output_closed = Arc::new(AtomicBool::new(false));
+        let output_closed = CancellationToken::new();
         let output_task_finished = Arc::new(AtomicBool::new(false));
         let output = OutputHandles {
             output_buffer: Arc::new(Mutex::new(OutputBuffers::default())),
             output_notify: Arc::new(Notify::new()),
             monitor_capture: Arc::new(std::sync::Mutex::new(Some(capture_tx))),
             monitor_capture_rx: Arc::new(std::sync::Mutex::new(None)),
-            output_closed: Arc::clone(&output_closed),
-            output_closed_notify: Arc::new(Notify::new()),
+            output_closed: output_closed.clone(),
             cancellation_token: CancellationToken::new(),
             drain_policy: OutputDrainPolicy::BoundedAfterExit,
             collection_finished: CancellationToken::new(),
@@ -947,7 +1084,7 @@ async fn local_capture_waits_for_reader_completion_after_channels_close() {
             Some(MonitorOutputChunk::StdoutClosed)
         );
         assert!(!output_task_finished.load(Ordering::Acquire));
-        assert!(!output_closed.load(Ordering::Acquire));
+        assert!(!output_closed.is_cancelled());
         assert_eq!(capture_rx.try_recv(), Err(mpsc::error::TryRecvError::Empty));
 
         if outcome.is_some() {
@@ -958,21 +1095,20 @@ async fn local_capture_waits_for_reader_completion_after_channels_close() {
             .expect("reader outcome must finish output collection");
 
         assert!(output_task_finished.load(Ordering::Acquire));
-        assert_eq!(output_closed.load(Ordering::Acquire), outcome == Some(true));
+        assert_eq!(output_closed.is_cancelled(), outcome == Some(true));
         assert_eq!(capture_rx.recv().await, None);
     }
 }
 
 #[tokio::test]
 async fn aborted_local_output_task_does_not_claim_output_eof() {
-    let output_closed = Arc::new(AtomicBool::new(false));
+    let output_closed = CancellationToken::new();
     let output = OutputHandles {
         output_buffer: Arc::new(Mutex::new(OutputBuffers::default())),
         output_notify: Arc::new(Notify::new()),
         monitor_capture: Arc::new(std::sync::Mutex::new(None)),
         monitor_capture_rx: Arc::new(std::sync::Mutex::new(None)),
-        output_closed: Arc::clone(&output_closed),
-        output_closed_notify: Arc::new(Notify::new()),
+        output_closed: output_closed.clone(),
         cancellation_token: CancellationToken::new(),
         drain_policy: OutputDrainPolicy::BoundedAfterExit,
         collection_finished: CancellationToken::new(),
@@ -996,21 +1132,20 @@ async fn aborted_local_output_task_does_not_claim_output_eof() {
     task.abort();
     let _ = task.await;
 
-    assert!(!output_closed.load(Ordering::Acquire));
+    assert!(!output_closed.is_cancelled());
     assert!(output_task_finished.load(Ordering::Acquire));
 }
 
 #[tokio::test]
 async fn monitor_stop_unblocks_full_capture_channel() {
     let (capture_tx, mut capture_rx) = monitor_capture_channel(1);
-    let output_closed = Arc::new(AtomicBool::new(false));
+    let output_closed = CancellationToken::new();
     let output = OutputHandles {
         output_buffer: Arc::new(Mutex::new(OutputBuffers::default())),
         output_notify: Arc::new(Notify::new()),
         monitor_capture: Arc::new(std::sync::Mutex::new(Some(capture_tx))),
         monitor_capture_rx: Arc::new(std::sync::Mutex::new(None)),
-        output_closed: Arc::clone(&output_closed),
-        output_closed_notify: Arc::new(Notify::new()),
+        output_closed: output_closed.clone(),
         cancellation_token: CancellationToken::new(),
         drain_policy: OutputDrainPolicy::BoundedAfterExit,
         collection_finished: CancellationToken::new(),
@@ -1054,7 +1189,7 @@ async fn monitor_stop_unblocks_full_capture_channel() {
         .expect("monitor stop should release capture backpressure")
         .expect("output task should finish normally");
     assert!(output_task_finished.load(Ordering::Acquire));
-    assert!(output_closed.load(Ordering::Acquire));
+    assert!(output_closed.is_cancelled());
 
     assert_eq!(
         capture_rx.recv().await,
@@ -1073,4 +1208,89 @@ async fn monitor_stop_unblocks_full_capture_channel() {
         None,
         "the bounded-loss marker must be emitted at most once"
     );
+}
+#[tokio::test(start_paused = true)]
+async fn closed_output_is_classified_without_waiting_for_more_output() {
+    use codex_sandboxing::SandboxType;
+    for sandbox_type in [SandboxType::None, SandboxType::LinuxSeccomp] {
+        let process = remote_process(
+            WriteStatus::Accepted,
+            /*terminate_error*/ None,
+            sandbox_type,
+        )
+        .await;
+        let output = process.output_handles();
+        output
+            .output_buffer
+            .lock()
+            .await
+            .push_chunk(ExecOutputStream::Stderr, b"permission denied");
+        process.terminate_confirmed().await.expect("terminate");
+        output.output_closed.cancelled().await;
+
+        let start = tokio::time::Instant::now();
+        let result = process.check_for_sandbox_denial().await;
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+        if sandbox_type == SandboxType::None {
+            result.expect("unsandboxed failure is not a sandbox denial");
+        } else {
+            assert!(matches!(
+                result,
+                Err(UnifiedExecError::SandboxDenied { .. })
+            ));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn output_closing_during_denial_check_wakes_without_timeout() {
+    use codex_sandboxing::SandboxType;
+    for sandbox_type in [SandboxType::None, SandboxType::LinuxSeccomp] {
+        let process = remote_process(
+            WriteStatus::Accepted,
+            /*terminate_error*/ None,
+            sandbox_type,
+        )
+        .await;
+        process
+            .output_handles()
+            .output_buffer
+            .lock()
+            .await
+            .push_chunk(ExecOutputStream::Stderr, b"permission denied");
+
+        let check = process.check_for_sandbox_denial();
+        tokio::pin!(check);
+        let start = tokio::time::Instant::now();
+        assert!(futures::poll!(check.as_mut()).is_pending());
+        process.terminate_confirmed().await.expect("terminate");
+
+        let result = check.await;
+        assert_eq!(start.elapsed(), std::time::Duration::ZERO);
+        if sandbox_type == SandboxType::None {
+            result.expect("unsandboxed failure is not a sandbox denial");
+        } else {
+            assert!(matches!(
+                result,
+                Err(UnifiedExecError::SandboxDenied { .. })
+            ));
+        }
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn open_output_preserves_denial_context_timeout() {
+    let process = remote_process(
+        WriteStatus::Accepted,
+        /*terminate_error*/ None,
+        codex_sandboxing::SandboxType::None,
+    )
+    .await;
+
+    let start = tokio::time::Instant::now();
+    process
+        .check_for_sandbox_denial()
+        .await
+        .expect("running process is not a sandbox denial");
+    assert_eq!(start.elapsed(), std::time::Duration::from_millis(20));
 }

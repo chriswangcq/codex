@@ -5,12 +5,15 @@ use codex_app_server_protocol::CommandMonitorInfo;
 use codex_protocol::parse_command::ParsedCommand;
 use std::time::Instant;
 
+use crate::exec_cell::PendingLine;
+use crate::exec_cell::plain_output_text;
 use crate::exec_command::split_command_string;
 
 pub(super) struct RunningCommand {
     pub(super) command: Vec<String>,
     pub(super) parsed_cmd: Vec<ParsedCommand>,
     pub(super) source: ExecCommandSource,
+    pub(super) ends_with_turn: bool,
 }
 
 pub(super) struct UnifiedExecProcessSummary {
@@ -18,6 +21,7 @@ pub(super) struct UnifiedExecProcessSummary {
     pub(super) call_id: String,
     pub(super) command_display: String,
     pub(super) recent_chunks: Vec<String>,
+    pub(super) pending: PendingLine,
     pub(super) kind: UnifiedExecProcessKind,
     pub(super) started_at: Instant,
 }
@@ -37,11 +41,12 @@ pub(super) struct MonitorOutputBatch {
     pub(super) event: String,
 }
 
-const MAX_RECENT_TERMINAL_LINES: usize = 3;
 const MAX_MONITOR_OUTPUT_BYTES: usize = 8 * 1024;
 const MAX_MONITOR_DETAIL_LINES: usize = 10;
 
 impl UnifiedExecProcessSummary {
+    pub(super) const MAX_RECENT_CHUNKS: usize = 3;
+
     pub(super) fn new(
         key: String,
         call_id: String,
@@ -59,6 +64,7 @@ impl UnifiedExecProcessSummary {
             call_id,
             command_display,
             recent_chunks: Vec::new(),
+            pending: PendingLine::default(),
             kind,
             started_at: Instant::now(),
         }
@@ -80,15 +86,34 @@ impl UnifiedExecProcessSummary {
         }
     }
 
+    pub(super) fn recent_lines(&self) -> Vec<String> {
+        let mut lines = self.recent_chunks.clone();
+        let pending = plain_output_text(self.pending.clone().render());
+        if !pending.is_empty() {
+            if lines.len() == Self::MAX_RECENT_CHUNKS {
+                lines.remove(0);
+            }
+            lines.push(pending);
+        }
+        lines
+    }
+
     pub(super) fn record_output(&mut self, chunk: &str) -> Option<MonitorOutputBatch> {
         if matches!(&self.kind, UnifiedExecProcessKind::BackgroundTerminal) {
-            self.push_recent_lines(
-                chunk
-                    .lines()
-                    .map(str::trim_end)
-                    .filter(|line| !line.is_empty())
-                    .map(str::to_string),
-            );
+            let limit = Self::MAX_RECENT_CHUNKS;
+            let insert_at = self.recent_chunks.len();
+            for line in self
+                .pending
+                .push_lines(chunk)
+                .rev()
+                .map(plain_output_text)
+                .filter(|line| !line.is_empty())
+                .take(limit)
+            {
+                self.recent_chunks.insert(insert_at, line);
+            }
+            let excess = self.recent_chunks.len().saturating_sub(limit);
+            self.recent_chunks.drain(..excess);
             return None;
         }
         let (description, lines) = match &mut self.kind {
@@ -122,14 +147,6 @@ impl UnifiedExecProcessSummary {
         }
         let event = lines.join("\n");
         (!event.is_empty()).then_some(MonitorOutputBatch { description, event })
-    }
-
-    fn push_recent_lines(&mut self, lines: impl IntoIterator<Item = String>) {
-        self.recent_chunks.extend(lines);
-        if self.recent_chunks.len() > MAX_RECENT_TERMINAL_LINES {
-            let drop_count = self.recent_chunks.len() - MAX_RECENT_TERMINAL_LINES;
-            self.recent_chunks.drain(0..drop_count);
-        }
     }
 }
 

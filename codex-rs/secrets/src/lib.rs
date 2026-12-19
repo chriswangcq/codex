@@ -18,6 +18,8 @@ mod sanitizer;
 
 pub use local::LocalSecretsBackend;
 pub use local::LocalSecretsNamespace;
+pub use local::LocalSecretsSnapshot;
+pub use sanitizer::redact_command_history;
 pub use sanitizer::redact_secrets;
 
 const KEYRING_SERVICE: &str = "codex";

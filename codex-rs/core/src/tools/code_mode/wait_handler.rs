@@ -59,10 +59,7 @@ impl ToolExecutor<ToolInvocation> for CodeModeWaitHandler {
         self.spec.clone()
     }
 
-    fn handle<'a>(&'a self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'a>
-    where
-        ToolInvocation: 'a,
-    {
+    fn handle(&self, invocation: ToolInvocation) -> codex_tools::ToolExecutorFuture<'_> {
         Box::pin(self.handle_call(invocation))
     }
 }
@@ -85,7 +82,7 @@ impl CodeModeWaitHandler {
         skip_all,
         fields(
             conversation.id = %invocation.session.thread_id,
-            turn_id = invocation.turn.sub_id.as_str(),
+            turn_id = invocation.step_context.turn.sub_id.as_str(),
             call_id = trace_id(&invocation.call_id),
             cell.id = tracing::field::Empty,
             outcome = "interrupted",
@@ -98,13 +95,13 @@ impl CodeModeWaitHandler {
         let handler_span = tracing::Span::current();
         let ToolInvocation {
             session,
-            turn,
             step_context,
             call_id,
             tool_name,
             payload,
             ..
         } = invocation;
+        let turn = step_context.turn.clone();
 
         let mut telemetry = CodeModeToolCallGuard::new(
             &session,
@@ -126,19 +123,17 @@ impl CodeModeWaitHandler {
                 let started_at = std::time::Instant::now();
                 telemetry.cell_id = Some(args.cell_id.clone());
                 let cell_id = codex_code_mode::CellId::new(args.cell_id);
+                let code_mode = &exec.session.services.code_mode_service;
+                let yielded = code_mode.dispatch_broker.yielded_cell(&cell_id);
                 let wait_response = if args.terminate {
-                    exec.session
-                        .services
-                        .code_mode_service
+                    code_mode
                         .terminate(codex_code_mode::TerminateRequest {
                             cell_id: cell_id.clone(),
                             max_output_tokens: args.max_tokens,
                         })
                         .await
                 } else {
-                    exec.session
-                        .services
-                        .code_mode_service
+                    code_mode
                         .wait(
                             codex_code_mode::WaitRequest {
                                 cell_id: cell_id.clone(),
@@ -154,11 +149,23 @@ impl CodeModeWaitHandler {
                     FunctionCallError::RespondToModel(error)
                 })?;
                 if let codex_code_mode::WaitOutcome::LiveCell(response) = &wait_response {
+                    // Dispatch already records failed waits. Re-parsing {"cell_id": 5} during
+                    // replay used to abort the whole trace, and even a valid string can name
+                    // a closed cell. Only the host can confirm which cell this wait reached.
                     let runtime_cell_id = match response {
                         RuntimeResponse::Yielded { cell_id, .. }
                         | RuntimeResponse::Terminated { cell_id, .. }
                         | RuntimeResponse::Result { cell_id, .. } => cell_id,
                     };
+                    let cell_trace = exec
+                        .session
+                        .services
+                        .rollout_thread_trace
+                        .code_cell_trace_context(
+                            exec.turn.sub_id.as_str(),
+                            runtime_cell_id.as_str(),
+                        );
+                    cell_trace.record_wait_target(&call_id);
                     tracing::Span::current().record("cell.id", trace_id(runtime_cell_id.as_str()));
                     telemetry.cell_id = Some(runtime_cell_id.to_string());
                     exec.session
@@ -174,18 +181,8 @@ impl CodeModeWaitHandler {
                                     .unwrap_or_default(),
                             },
                         );
-                        exec.session
-                            .services
-                            .rollout_thread_trace
-                            .code_cell_trace_context(
-                                exec.turn.sub_id.as_str(),
-                                runtime_cell_id.as_str(),
-                            )
-                            .record_ended(response);
-                        exec.session
-                            .services
-                            .code_mode_service
-                            .finish_cell_dispatch(runtime_cell_id);
+                        cell_trace.record_ended(response);
+                        code_mode.finish_cell_dispatch(runtime_cell_id);
                         exec.session
                             .services
                             .analytics_events_client
@@ -200,6 +197,15 @@ impl CodeModeWaitHandler {
                 } else {
                     telemetry.record_cell_timing(&cell_id, CodeModeCellTiming::CellUnavailable);
                 }
+                if let Some(cell) = yielded
+                    && !matches!(
+                        &wait_response,
+                        codex_code_mode::WaitOutcome::LiveCell(RuntimeResponse::Yielded { .. })
+                    )
+                {
+                    cell.collected
+                        .store(true, std::sync::atomic::Ordering::Relaxed);
+                }
                 if let Some(code_mode_host_duration) = wait_response.code_mode_host_duration() {
                     telemetry.record_code_mode_host_duration(code_mode_host_duration);
                 }
@@ -211,7 +217,7 @@ impl CodeModeWaitHandler {
                     &step_context.settings.model_info,
                     wait_response.into(),
                     args.max_tokens,
-                    exec.session.services.code_mode_service.output_truncation(),
+                    code_mode.output_truncation(),
                     wall_time,
                     exec.turn.config.code_mode.experimental_show_cell_overhead,
                 )))

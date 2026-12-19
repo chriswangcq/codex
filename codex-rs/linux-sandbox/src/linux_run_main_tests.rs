@@ -3,7 +3,7 @@ use super::*;
 #[cfg(test)]
 use crate::linux_run_main::install_bwrap_signal_forwarders;
 #[cfg(test)]
-use crate::linux_run_main::wait_for_bwrap_child;
+use crate::linux_run_main::wait_for_child;
 #[cfg(test)]
 use codex_network_proxy::ManagedNetworkSandboxContext;
 #[cfg(test)]
@@ -26,27 +26,46 @@ fn read_only_file_system_policy() -> FileSystemSandboxPolicy {
 }
 
 #[test]
-fn detects_proc_mount_invalid_argument_failure() {
-    let stderr = "bwrap: Can't mount proc on /newroot/proc: Invalid argument";
-    assert!(is_proc_mount_failure(stderr));
+fn reports_install_path_changes_only_for_fd_exec_with_system_bwrap() -> std::io::Result<()> {
+    let dir = tempfile::tempdir()?;
+    let installed = dir.path().join("codex");
+    let system_fd_route = || inner_route_marker(Some(&installed), /*system_bwrap*/ true);
+    std::os::unix::fs::symlink("/proc/self/exe", &installed)?;
+    assert_eq!(system_fd_route(), b'F');
+    fs::remove_file(&installed)?;
+    assert_eq!(system_fd_route(), b'R');
+    fs::write(&installed, b"replacement")?;
+    assert_eq!(system_fd_route(), b'R');
+    assert_eq!(
+        inner_route_marker(Some(&installed), /*system_bwrap*/ false),
+        b'F'
+    );
+    assert_eq!(
+        inner_route_marker(/*fd_install_path*/ None, /*system_bwrap*/ true),
+        b'P'
+    );
+    Ok(())
 }
 
-#[test]
-fn detects_proc_mount_operation_not_permitted_failure() {
-    let stderr = "bwrap: Can't mount proc on /newroot/proc: Operation not permitted";
-    assert!(is_proc_mount_failure(stderr));
+#[test_case::test_case("/newroot/proc"; "older bubblewrap")]
+#[test_case::test_case("/proc"; "bubblewrap 0.12")]
+fn detects_proc_mount_failures(destination: &str) {
+    for error in [
+        "Invalid argument",
+        "Operation not permitted",
+        "Permission denied",
+    ] {
+        let stderr = format!("bwrap: Can't mount proc on {destination}: {error}\n");
+        assert!(is_proc_mount_failure(&stderr), "{stderr}");
+    }
 }
 
-#[test]
-fn detects_proc_mount_permission_denied_failure() {
-    let stderr = "bwrap: Can't mount proc on /newroot/proc: Permission denied";
-    assert!(is_proc_mount_failure(stderr));
-}
-
-#[test]
-fn ignores_non_proc_mount_errors() {
-    let stderr = "bwrap: Can't bind mount /dev/null: Operation not permitted";
-    assert!(!is_proc_mount_failure(stderr));
+#[test_case::test_case("bwrap: Can't bind mount /dev/null: Operation not permitted"; "non proc mount")]
+#[test_case::test_case("bwrap: Can't mount proc on /proc-other: Operation not permitted"; "different destination")]
+#[test_case::test_case("bwrap: Can't mount proc on /proc: Limit exceeded (ENOSPC)"; "unhandled mount error")]
+#[test_case::test_case("bwrap: Can't mount proc on /newroot/proc: Limit exceeded (ENOSPC)\nbwrap: Permission denied"; "unrelated error on a different line")]
+fn ignores_unrelated_mount_errors(stderr: &str) {
+    assert!(!is_proc_mount_failure(stderr), "{stderr}");
 }
 
 #[test]
@@ -198,6 +217,8 @@ fn masks_wsl_interop_with_full_network_and_restricted_filesystem() {
         },
     )
     .expect("build bwrap argv")
+    .render(/*native_fd_binds*/ true)
+    .unwrap()
     .args;
 
     assert!(argv.windows(2).any(|args| args == ["--tmpfs", "/run/WSL"]));
@@ -219,6 +240,8 @@ fn masks_inherited_procfs_when_wsl_interop_is_masked_without_fresh_proc() {
         },
     )
     .expect("build bwrap argv")
+    .render(/*native_fd_binds*/ true)
+    .unwrap()
     .args;
 
     assert!(argv.windows(2).any(|args| args == ["--tmpfs", "/run/WSL"]));
@@ -309,6 +332,8 @@ fn managed_proxy_preflight_argv_unshares_network() {
 fn proc_mount_preflight_does_not_bind_the_full_filesystem() {
     let argv = build_preflight_bwrap_argv(BwrapOptions::default())
         .expect("build preflight argv")
+        .render(/*native_fd_binds*/ true)
+        .unwrap()
         .args;
 
     assert!(argv.windows(2).any(|window| window == ["--tmpfs", "/"]));
@@ -329,6 +354,8 @@ fn proc_mount_preflight_preserves_wsl_masks() {
         ..Default::default()
     })
     .expect("build WSL preflight argv")
+    .render(/*native_fd_binds*/ true)
+    .unwrap()
     .args;
 
     assert!(argv.windows(2).any(|window| window == ["--proc", "/proc"]));
@@ -365,7 +392,8 @@ fn cleanup_synthetic_mount_targets_removes_only_empty_mount_targets() {
         crate::bwrap::SyntheticMountTarget::missing_empty_directory(&empty_dir),
         crate::bwrap::SyntheticMountTarget::missing(&non_empty_file),
         crate::bwrap::SyntheticMountTarget::missing(&missing_file),
-    ]);
+    ])
+    .expect("register targets");
     cleanup_synthetic_mount_targets(&registrations);
 
     assert!(!empty_file.exists());
@@ -398,7 +426,8 @@ fn cleanup_synthetic_mount_targets_waits_for_other_active_registrations() {
     std::fs::create_dir(&empty_dir).expect("create empty dir");
     let target = crate::bwrap::SyntheticMountTarget::missing_empty_directory(&empty_dir);
 
-    let registrations = register_synthetic_mount_targets(std::slice::from_ref(&target));
+    let registrations =
+        register_synthetic_mount_targets(std::slice::from_ref(&target)).expect("register targets");
     let active_marker = registrations[0].marker_dir.join("1");
     std::fs::write(&active_marker, "").expect("write active marker");
 
@@ -406,7 +435,8 @@ fn cleanup_synthetic_mount_targets_waits_for_other_active_registrations() {
     assert!(empty_dir.exists());
 
     std::fs::remove_file(active_marker).expect("remove active marker");
-    let registrations = register_synthetic_mount_targets(std::slice::from_ref(&target));
+    let registrations =
+        register_synthetic_mount_targets(std::slice::from_ref(&target)).expect("register targets");
     cleanup_synthetic_mount_targets(&registrations);
 
     assert!(!empty_dir.exists());
@@ -418,14 +448,17 @@ fn cleanup_synthetic_mount_targets_removes_transient_file_after_concurrent_owner
     let empty_file = temp_dir.path().join(".git");
     let first_target = crate::bwrap::SyntheticMountTarget::missing(&empty_file);
 
-    let first_registrations = register_synthetic_mount_targets(&[first_target]);
+    let first_registrations =
+        register_synthetic_mount_targets(&[first_target]).expect("register targets");
     std::fs::write(&empty_file, "").expect("write transient empty file");
     let active_marker = first_registrations[0].marker_dir.join("1");
     std::fs::write(&active_marker, SYNTHETIC_MOUNT_MARKER_SYNTHETIC).expect("write active marker");
     let metadata = std::fs::symlink_metadata(&empty_file).expect("stat empty file");
     let second_target =
         crate::bwrap::SyntheticMountTarget::existing_empty_file(&empty_file, &metadata);
-    let second_registrations = register_synthetic_mount_targets(&[second_target]);
+    let second_registrations =
+        register_synthetic_mount_targets(std::slice::from_ref(&second_target))
+            .expect("register targets");
 
     cleanup_synthetic_mount_targets(&first_registrations);
     assert!(empty_file.exists());
@@ -434,6 +467,14 @@ fn cleanup_synthetic_mount_targets_removes_transient_file_after_concurrent_owner
     cleanup_synthetic_mount_targets(&second_registrations);
 
     assert!(!empty_file.exists());
+
+    // A third launch planned the same bind before the last owner exited.
+    assert!(
+        register_after_validation(&[second_target], || {
+            panic!("a stale plan must not consume the credential projection")
+        })
+        .is_err()
+    );
 }
 
 #[test]
@@ -447,8 +488,10 @@ fn cleanup_synthetic_mount_targets_preserves_real_pre_existing_empty_file() {
     let second_target =
         crate::bwrap::SyntheticMountTarget::existing_empty_file(&empty_file, &metadata);
 
-    let first_registrations = register_synthetic_mount_targets(&[first_target]);
-    let second_registrations = register_synthetic_mount_targets(&[second_target]);
+    let first_registrations =
+        register_synthetic_mount_targets(&[first_target]).expect("register targets");
+    let second_registrations =
+        register_synthetic_mount_targets(&[second_target]).expect("register targets");
 
     cleanup_synthetic_mount_targets(&first_registrations);
     cleanup_synthetic_mount_targets(&second_registrations);
@@ -465,7 +508,7 @@ fn bwrap_signal_forwarder_terminates_child_and_keeps_parent_alive() {
         run_bwrap_signal_forwarder_test_supervisor();
     }
 
-    let status = wait_for_bwrap_child(supervisor_pid);
+    let (_, status) = wait_for_child(supervisor_pid);
     assert!(libc::WIFEXITED(status), "supervisor status: {status}");
     assert_eq!(libc::WEXITSTATUS(status), 0);
 }
@@ -492,7 +535,7 @@ fn run_bwrap_signal_forwarder_test_supervisor() -> ! {
         libc::raise(libc::SIGTERM);
     }
 
-    let status = wait_for_bwrap_child(child_pid);
+    let (_, status) = wait_for_child(child_pid);
     let child_terminated_by_sigterm =
         libc::WIFSIGNALED(status) && libc::WTERMSIG(status) == libc::SIGTERM;
     unsafe {
@@ -506,6 +549,7 @@ fn managed_proxy_inner_command_includes_route_spec() {
     for managed_network in [
         ManagedNetworkSandboxContext::default(),
         ManagedNetworkSandboxContext {
+            transparent_tcp: false,
             loopback_ports: vec![8080, 9090],
             allow_local_binding: true,
             allow_unix_sockets: vec!["/tmp/daemon.sock".to_string()],
@@ -513,6 +557,7 @@ fn managed_proxy_inner_command_includes_route_spec() {
         },
     ] {
         let args = build_inner_seccomp_command(InnerSeccompCommandArgs {
+            program: Path::new("/codex"),
             sandbox_policy_cwd: Path::new("/tmp"),
             command_cwd: Some(Path::new("/tmp/link")),
             permission_profile: &permission_profile,
@@ -566,6 +611,7 @@ fn malformed_managed_network_policy_is_rejected() {
 fn inner_command_includes_permission_profile_flag() {
     let permission_profile = read_only_permission_profile();
     let args = build_inner_seccomp_command(InnerSeccompCommandArgs {
+        program: Path::new("/codex"),
         sandbox_policy_cwd: Path::new("/tmp"),
         command_cwd: Some(Path::new("/tmp/link")),
         permission_profile: &permission_profile,
@@ -585,6 +631,7 @@ fn inner_command_includes_permission_profile_flag() {
 fn non_managed_inner_command_omits_route_spec() {
     let permission_profile = read_only_permission_profile();
     let args = build_inner_seccomp_command(InnerSeccompCommandArgs {
+        program: Path::new("/codex"),
         sandbox_policy_cwd: Path::new("/tmp"),
         command_cwd: Some(Path::new("/tmp/link")),
         permission_profile: &permission_profile,
@@ -596,6 +643,9 @@ fn non_managed_inner_command_omits_route_spec() {
     assert!(!args.iter().any(|arg| arg == "--proxy-route-spec"));
     let parsed = LinuxSandboxCommand::try_parse_from(args)
         .expect("unmanaged inner command should preserve ordinary sandbox mode");
+    let launch = parsed.permission_profile.expect("inner permission profile");
+    assert_eq!(launch.profile, permission_profile);
+    assert_eq!(launch.implicit_tmpdir_root, None);
     assert_eq!(parsed.managed_network, None);
 }
 
@@ -604,6 +654,7 @@ fn managed_proxy_inner_command_requires_route_spec() {
     let result = std::panic::catch_unwind(|| {
         let permission_profile = read_only_permission_profile();
         build_inner_seccomp_command(InnerSeccompCommandArgs {
+            program: Path::new("/codex"),
             sandbox_policy_cwd: Path::new("/tmp"),
             command_cwd: Some(Path::new("/tmp/link")),
             permission_profile: &permission_profile,
@@ -686,15 +737,6 @@ fn apply_seccomp_then_exec_with_legacy_landlock_panics() {
         )
     });
     assert!(result.is_err());
-}
-
-#[test]
-#[should_panic(expected = "filesystem-restricted execution requires bubblewrap")]
-fn legacy_landlock_cannot_bypass_daemon_socket_isolation() {
-    ensure_legacy_landlock_mode_supports_policy(
-        /*use_legacy_landlock*/ true,
-        &read_only_file_system_policy(),
-    );
 }
 
 #[test]

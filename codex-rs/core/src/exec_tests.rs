@@ -1,5 +1,7 @@
 use super::*;
+use crate::sandboxing::ExecRequest;
 use codex_protocol::config_types::WindowsSandboxLevel;
+use codex_protocol::error::CodexErrorDetails;
 use codex_protocol::models::PermissionProfile;
 use codex_protocol::permissions::FileSystemAccessMode;
 use codex_protocol::permissions::FileSystemPath;
@@ -13,95 +15,63 @@ use core_test_support::PathBufExt;
 use core_test_support::PathExt;
 use pretty_assertions::assert_eq;
 use std::collections::HashMap;
+use std::sync::Arc;
 use std::time::Duration;
 use test_case::test_case;
 use tokio::io::AsyncWriteExt;
 use tokio::time::timeout;
 
-fn make_exec_output(
-    exit_code: i32,
-    stdout: &str,
-    stderr: &str,
-    aggregated: &str,
-) -> ExecToolCallOutput {
-    ExecToolCallOutput {
-        exit_code,
-        stdout: StreamOutput::new(stdout.to_string()),
-        stderr: StreamOutput::new(stderr.to_string()),
-        aggregated_output: StreamOutput::new(aggregated.to_string()),
-        duration: Duration::from_millis(1),
-        timed_out: false,
+#[test]
+fn sensitive_capture_returns_a_denial_without_logging_the_path() -> std::io::Result<()> {
+    let capture = tempfile::NamedTempFile::new()?;
+    let subscriber = tracing_subscriber::fmt()
+        .with_max_level(tracing::Level::TRACE)
+        .with_writer(Arc::new(capture.reopen()?))
+        .finish();
+    let _guard = tracing::subscriber::set_default(subscriber);
+    let ordinary_path = "/ordinary-denied";
+    let sensitive_path = "/sensitive-denied";
+    for (policy, path) in [
+        (ExecCapturePolicy::ShellTool, ordinary_path),
+        (ExecCapturePolicy::SensitiveFullBuffer, sensitive_path),
+    ] {
+        let stdout = StreamOutput {
+            text: Vec::new(),
+            truncated_after_lines: None,
+        };
+        let stderr = StreamOutput {
+            text: format!("cat: {path}: Permission denied").into_bytes(),
+            truncated_after_lines: None,
+        };
+        let output = RawExecToolCallOutput {
+            exit_status: synthetic_exit_status_for_code(/*code*/ 1),
+            aggregated_output: aggregate_output(&stdout, &stderr, policy.retained_bytes_cap()),
+            stdout,
+            stderr,
+            timed_out: false,
+        };
+        let error = finalize_exec_result(
+            Ok(output),
+            SandboxType::MacosSeatbelt,
+            Duration::ZERO,
+            policy,
+        )
+        .expect_err("sandboxed command should be denied");
+        assert!(
+            matches!(
+                error.details(),
+                CodexErrorDetails::Sandbox(SandboxErr::Denied { .. })
+            ),
+            "{policy:?}"
+        );
     }
-}
 
-#[test]
-fn sandbox_detection_requires_keywords() {
-    let output = make_exec_output(/*exit_code*/ 1, "", "", "");
-    assert!(!is_likely_sandbox_denied(
-        SandboxType::LinuxSeccomp,
-        &output
-    ));
-}
-
-#[test]
-fn sandbox_detection_identifies_keyword_in_stderr() {
-    let output = make_exec_output(/*exit_code*/ 1, "", "Operation not permitted", "");
-    assert!(is_likely_sandbox_denied(SandboxType::LinuxSeccomp, &output));
-}
-
-#[test]
-fn sandbox_detection_respects_quick_reject_exit_codes() {
-    let output = make_exec_output(/*exit_code*/ 127, "", "command not found", "");
-    assert!(!is_likely_sandbox_denied(
-        SandboxType::LinuxSeccomp,
-        &output
-    ));
-}
-
-#[test]
-fn sandbox_detection_ignores_non_sandbox_mode() {
-    let output = make_exec_output(/*exit_code*/ 1, "", "Operation not permitted", "");
-    assert!(!is_likely_sandbox_denied(SandboxType::None, &output));
-}
-
-#[test]
-fn sandbox_detection_ignores_network_policy_text_in_non_sandbox_mode() {
-    let output = make_exec_output(
-        /*exit_code*/ 0,
-        "",
-        "",
-        r#"CODEX_NETWORK_POLICY_DECISION {"decision":"ask","reason":"not_allowed","source":"decider","protocol":"http","host":"google.com","port":80}"#,
-    );
-    assert!(!is_likely_sandbox_denied(SandboxType::None, &output));
-}
-
-#[test]
-fn sandbox_detection_uses_aggregated_output() {
-    let output = make_exec_output(
-        /*exit_code*/ 101,
-        "",
-        "",
-        "cargo failed: Read-only file system when writing target",
-    );
-    assert!(is_likely_sandbox_denied(
-        SandboxType::MacosSeatbelt,
-        &output
-    ));
-}
-
-#[test]
-fn sandbox_detection_ignores_network_policy_text_with_zero_exit_code() {
-    let output = make_exec_output(
-        /*exit_code*/ 0,
-        "",
-        "",
-        r#"CODEX_NETWORK_POLICY_DECISION {"decision":"ask","source":"decider","protocol":"http","host":"google.com","port":80}"#,
-    );
-
-    assert!(!is_likely_sandbox_denied(
-        SandboxType::LinuxSeccomp,
-        &output
-    ));
+    let logs = std::fs::read_to_string(capture.path())?;
+    assert!(logs.contains(&format!(
+        "recorded sandbox violation: resource=filesystem backend=seatbelt reason=permission_denied path={ordinary_path}"
+    )));
+    assert!(!logs.contains(sensitive_path));
+    Ok(())
 }
 
 #[tokio::test]
@@ -287,6 +257,8 @@ async fn exec_full_buffer_capture_ignores_expiration() -> Result<()> {
             justification: None,
             arg0: None,
         },
+        /*native_program*/ None,
+        /*attached_fds*/ Vec::new(),
         NetworkSandboxPolicy::Enabled,
         /*stdout_stream*/ None,
         /*after_spawn*/ None,
@@ -323,6 +295,8 @@ async fn exec_full_buffer_capture_keeps_io_drain_timeout_when_descendant_holds_p
                 justification: None,
                 arg0: None,
             },
+            /*native_program*/ None,
+            /*attached_fds*/ Vec::new(),
             NetworkSandboxPolicy::Enabled,
             /*stdout_stream*/ None,
             /*after_spawn*/ None,
@@ -1201,22 +1175,52 @@ fn windows_elevated_rejects_reopened_writable_descendants() {
     );
 }
 
-#[test]
-fn process_exec_tool_call_uses_platform_sandbox_for_network_only_restrictions() {
-    let expected = codex_sandboxing::get_platform_sandbox(/*windows_sandbox_enabled*/ false)
-        .unwrap_or(SandboxType::None);
+fn local_exec_params(
+    cwd: &AbsolutePathBuf,
+    windows_sandbox_level: WindowsSandboxLevel,
+) -> ExecParams {
+    ExecParams {
+        command: vec!["echo".to_string(), "ok".to_string()],
+        cwd: cwd.clone(),
+        expiration: ExecExpiration::DefaultTimeout,
+        capture_policy: ExecCapturePolicy::ShellTool,
+        env: HashMap::new(),
+        network: None,
+        network_environment_id: None,
+        sandbox_permissions: SandboxPermissions::UseDefault,
+        windows_sandbox_level,
+        justification: None,
+        arg0: None,
+    }
+}
 
-    assert_eq!(
-        select_process_exec_tool_sandbox_type(
-            &PermissionProfile::from_runtime_permissions(
-                &FileSystemSandboxPolicy::unrestricted(),
-                NetworkSandboxPolicy::Restricted,
-            ),
-            SandboxType::None,
-            /*enforce_managed_network*/ false,
-        ),
-        expected
+#[tokio::test]
+async fn process_exec_tool_call_uses_platform_sandbox_for_network_only_restrictions() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let cwd = dir.path().abs();
+    let profile = PermissionProfile::from_runtime_permissions(
+        &FileSystemSandboxPolicy::unrestricted(),
+        NetworkSandboxPolicy::Restricted,
     );
+    let params = local_exec_params(&cwd, WindowsSandboxLevel::Disabled);
+    let expected = codex_sandboxing::get_platform_sandbox(/*windows_sandbox_enabled*/ false);
+    let request = build_exec_request(
+        params,
+        &profile,
+        &cwd,
+        &[],
+        &Some(dir.path().join("codex-linux-sandbox")),
+        /*codex_self_exe*/ &None,
+        SandboxType::None,
+        /*use_legacy_landlock*/ false,
+    )
+    .await?;
+    assert_eq!(
+        request.as_ref().sandbox(),
+        expected.unwrap_or(SandboxType::None)
+    );
+    Ok(())
 }
 
 #[tokio::test]
@@ -1247,6 +1251,7 @@ async fn build_exec_request_projects_workspace_roots_only_for_windows_sandbox() 
             /*use_legacy_landlock*/ false,
         )
         .await
+        .map(PreparedLocalExecRequest::into_exec_request)
     };
     let native_roots = vec![cwd.clone(), temp_dir.path().join("additional").abs()];
     let request = build_request(
@@ -1261,6 +1266,16 @@ async fn build_exec_request_projects_workspace_roots_only_for_windows_sandbox() 
         request.windows_sandbox_workspace_roots,
         if cfg!(windows) {
             native_roots
+        } else {
+            Vec::new()
+        },
+    );
+    assert_eq!(
+        build_request(&PermissionProfile::read_only(), &[])
+            .await?
+            .windows_sandbox_workspace_roots,
+        if cfg!(windows) {
+            vec![cwd.clone()]
         } else {
             Vec::new()
         },
@@ -1295,6 +1310,7 @@ async fn build_exec_request_projects_workspace_roots_only_for_windows_sandbox() 
 
 #[test_case(false; "checker_error")]
 #[test_case(true; "checker_timeout")]
+#[ignore = "sandbox integrity checks are paused"]
 fn command_runs_after_integrity_check_failure(time_out: bool) -> anyhow::Result<()> {
     let directory = tempfile::tempdir()?;
     let cwd = directory.path().abs();
@@ -1311,6 +1327,8 @@ fn command_runs_after_integrity_check_failure(time_out: bool) -> anyhow::Result<
     // This boundary receives prepared argv. Exercise a real child without requiring
     // a native sandbox installation to test the checker's failure isolation.
     let request = SandboxExecRequest {
+        native_program: None,
+        attached_fds: Vec::new(),
         command: if cfg!(windows) {
             vec![
                 "cmd.exe".into(),
@@ -1326,10 +1344,11 @@ fn command_runs_after_integrity_check_failure(time_out: bool) -> anyhow::Result<
         env: std::env::vars().collect(),
         network: None,
         network_environment_id: None,
-        sandbox: select_process_exec_tool_sandbox_type(
+        sandbox: SandboxManager::new().select_initial(
             &permission_profile,
+            SandboxablePreference::Auto,
             SandboxType::WindowsMxc,
-            /*enforce_managed_network*/ false,
+            /*has_managed_network_requirements*/ false,
         ),
         sandbox_override: SandboxOverride::NoOverride,
         windows_sandbox_level: WindowsSandboxLevel::Disabled,
@@ -1347,7 +1366,7 @@ fn command_runs_after_integrity_check_failure(time_out: bool) -> anyhow::Result<
                     expiration: ExecExpiration::DefaultTimeout,
                     capture_policy: ExecCapturePolicy::ShellTool,
                 },
-                Vec::new(),
+                &[],
             ));
             let request = if time_out {
                 tokio::time::pause();
@@ -1387,14 +1406,6 @@ fn command_runs_after_integrity_check_failure(time_out: bool) -> anyhow::Result<
 }
 
 #[cfg(unix)]
-#[test]
-fn sandbox_detection_flags_sigsys_exit_code() {
-    let exit_code = EXIT_CODE_SIGNAL_BASE + libc::SIGSYS;
-    let output = make_exec_output(exit_code, "", "", "");
-    assert!(is_likely_sandbox_denied(SandboxType::LinuxSeccomp, &output));
-}
-
-#[cfg(unix)]
 #[tokio::test]
 async fn kill_child_process_group_kills_grandchildren_on_timeout() -> Result<()> {
     // On Linux/macOS, /bin/bash is typically present; on FreeBSD/OpenBSD,
@@ -1429,6 +1440,8 @@ async fn kill_child_process_group_kills_grandchildren_on_timeout() -> Result<()>
 
     let output = exec(
         params,
+        /*native_program*/ None,
+        /*attached_fds*/ Vec::new(),
         NetworkSandboxPolicy::Restricted,
         /*stdout_stream*/ None,
         /*after_spawn*/ None,

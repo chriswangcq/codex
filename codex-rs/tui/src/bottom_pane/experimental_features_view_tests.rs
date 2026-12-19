@@ -24,7 +24,7 @@ fn experimental_features_keep_following_choice_at_wrap_boundary() {
         ThreadId::new(),
         /*catalog_rx*/ None,
         AppEventSender::new(app_tx),
-        crate::keymap::RuntimeKeymap::defaults().list,
+        crate::keymap::RuntimeKeymap::default_list(),
     );
 
     let mut snapshots = Vec::new();
@@ -68,7 +68,7 @@ fn experimental_features_display_metadata() {
             ThreadId::new(),
             /*catalog_rx*/ None,
             AppEventSender::new(app_tx),
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
         snapshot_view(&format!("experimental_features_{}", feature.key()), &view);
     }
@@ -95,7 +95,7 @@ fn experimental_features_discovery_preserves_server_order_and_accepts_new_keys()
         ThreadId::new(),
         Some(catalog_rx),
         AppEventSender::new(app_tx),
-        crate::keymap::RuntimeKeymap::defaults().list,
+        crate::keymap::RuntimeKeymap::default_list(),
     );
     view.toggle_selected();
     let mut stable = server_feature("stable_feature");
@@ -106,6 +106,7 @@ fn experimental_features_discovery_preserves_server_order_and_accepts_new_keys()
             server_feature("future_feature"),
             server_feature("worktrees"),
             server_feature("realtime_conversation"),
+            server_feature("tui_extensions_statusline"),
             stable,
             server_feature("prevent_idle_sleep"),
         ]))
@@ -191,14 +192,10 @@ fn experimental_features_discovery_preserves_server_order_and_accepts_new_keys()
         .send(Err("Persistent write rejection".to_string()))
         .unwrap();
     view.pre_draw_tick(Instant::now());
-    // Cancel saves new special edits without retrying the failed generic write.
+    // Cancel discards new edits without retrying the failed write.
     view.features[2].enabled = true;
     view.handle_key_event(KeyEvent::from(KeyCode::Esc));
     assert!(view.is_complete());
-    assert!(
-        matches!(app_rx.try_recv().unwrap(), AppEvent::UpdateFeatureFlags { updates }
-        if updates == vec![(Feature::PreventIdleSleep, true)])
-    );
     assert!(app_rx.try_recv().is_err());
 }
 
@@ -224,7 +221,7 @@ fn experimental_features_empty_error_and_cancel_remain_usable() {
             ThreadId::new(),
             Some(catalog_rx),
             AppEventSender::new(app_tx),
-            crate::keymap::RuntimeKeymap::defaults().list,
+            crate::keymap::RuntimeKeymap::default_list(),
         );
         assert!(view.next_frame_delay().is_some());
         catalog_tx.send(result).unwrap();
@@ -239,6 +236,7 @@ fn experimental_features_empty_error_and_cancel_remain_usable() {
         let mut buffer = Buffer::empty(area);
         view.render(area, &mut buffer);
         insta::assert_snapshot!(snapshot, buffer_text(&buffer));
+        view.toggle_selected();
         view.on_ctrl_c();
         assert!(view.is_complete());
         assert!(app_rx.try_recv().is_err());
@@ -250,7 +248,7 @@ fn experimental_features_empty_error_and_cancel_remain_usable() {
         ThreadId::new(),
         Some(catalog_rx),
         AppEventSender::new(app_tx),
-        crate::keymap::RuntimeKeymap::defaults().list,
+        crate::keymap::RuntimeKeymap::default_list(),
     );
     drop(view);
     assert!(catalog_tx.send(Ok(Vec::new())).is_err());

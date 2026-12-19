@@ -134,7 +134,7 @@ async fn run_command_monitor(
             Arc::clone(&deadline_fired),
             Arc::clone(&deadline_stop_error),
             Arc::clone(&deadline_notify),
-            Arc::clone(&output.output_closed),
+            output.output_closed.clone(),
         );
     }
 
@@ -203,7 +203,7 @@ fn spawn_deadline_supervisor(
     deadline_fired: Arc<AtomicBool>,
     deadline_stop_error: Arc<StdMutex<Option<String>>>,
     deadline_notify: Arc<Notify>,
-    output_closed: Arc<AtomicBool>,
+    output_closed: CancellationToken,
 ) {
     tokio::spawn(async move {
         tokio::select! {
@@ -211,7 +211,7 @@ fn spawn_deadline_supervisor(
             _ = tokio::time::sleep(Duration::from_millis(timeout_ms)) => {}
         }
         let monitor_stop_guard = process.begin_monitor_stop();
-        if process.has_exited() && output_closed.load(Ordering::Acquire) {
+        if process.has_exited() && output_closed.is_cancelled() {
             return;
         }
 

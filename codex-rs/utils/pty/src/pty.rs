@@ -1,6 +1,8 @@
 use std::collections::HashMap;
+use std::ffi::OsStr;
 #[cfg(unix)]
 use std::fs::File;
+#[cfg(not(unix))]
 use std::io::ErrorKind;
 #[cfg(unix)]
 use std::os::fd::AsRawFd;
@@ -11,6 +13,8 @@ use std::os::fd::RawFd;
 #[cfg(all(unix, not(target_os = "linux")))]
 use std::os::unix::process::CommandExt;
 use std::path::Path;
+#[cfg(unix)]
+use std::path::PathBuf;
 #[cfg(all(unix, not(target_os = "linux")))]
 use std::process::Command as StdCommand;
 #[cfg(all(unix, not(target_os = "linux")))]
@@ -23,11 +27,12 @@ use std::time::Duration;
 
 use anyhow::Result;
 use portable_pty::CommandBuilder;
-#[cfg(not(windows))]
+#[cfg(not(any(unix, windows)))]
 use portable_pty::native_pty_system;
 use tokio::sync::Notify;
 use tokio::sync::mpsc;
 use tokio::sync::oneshot;
+#[cfg(not(unix))]
 use tokio::task::JoinHandle;
 
 #[cfg(target_os = "linux")]
@@ -36,7 +41,6 @@ use crate::process::ChildTerminator;
 use crate::process::ProcessHandle;
 use crate::process::ProcessSignal;
 use crate::process::PtyHandles;
-use crate::process::PtyMasterHandle;
 use crate::process::SpawnedProcess;
 use crate::process::TerminalSize;
 #[cfg(unix)]
@@ -71,49 +75,20 @@ pub fn conpty_supported() -> bool {
     true
 }
 
+#[cfg(not(unix))]
 struct PtyChildTerminator {
     #[cfg(not(unix))]
     killer: Box<dyn portable_pty::ChildKiller + Send + Sync>,
-    #[cfg(unix)]
-    process_group_id: Option<u32>,
 }
 
+#[cfg(not(unix))]
 impl ChildTerminator for PtyChildTerminator {
     fn signal(&mut self, signal: ProcessSignal) -> std::io::Result<()> {
-        match signal {
-            ProcessSignal::Interrupt => {
-                #[cfg(unix)]
-                if let Some(process_group_id) = self.process_group_id {
-                    return crate::process_group::interrupt_process_group(process_group_id);
-                }
-
-                Err(crate::process::unsupported_signal(signal))
-            }
-        }
+        Err(crate::process::unsupported_signal(signal))
     }
 
     fn kill(&mut self) -> std::io::Result<()> {
-        #[cfg(unix)]
-        if let Some(process_group_id) = self.process_group_id {
-            // The PTY child is a session leader, so its PID is the authoritative
-            // process-group ID. Never fall back to portable-pty's cached raw PID:
-            // after root exit that PID can be reused while descendants keep the
-            // old process group alive.
-            return crate::process_group::kill_process_group(process_group_id);
-        }
-
-        #[cfg(not(unix))]
-        {
-            return self.killer.kill();
-        }
-
-        #[cfg(unix)]
-        {
-            Err(std::io::Error::new(
-                ErrorKind::Unsupported,
-                "PTY process group ID is unavailable",
-            ))
-        }
+        self.killer.kill()
     }
 
     fn force_kill(&mut self, _root_exited: bool) -> std::io::Result<()> {
@@ -138,6 +113,10 @@ struct RawPidTerminator {
 
 #[cfg(unix)]
 impl ChildTerminator for RawPidTerminator {
+    fn request_exit(&self) -> bool {
+        crate::process_group::terminate_process_group(self.process_group_id).unwrap_or(false)
+    }
+
     fn signal(&mut self, signal: ProcessSignal) -> std::io::Result<()> {
         match signal {
             ProcessSignal::Interrupt => {
@@ -151,6 +130,7 @@ impl ChildTerminator for RawPidTerminator {
     }
 }
 
+#[cfg(not(unix))]
 fn platform_native_pty_system() -> Box<dyn portable_pty::PtySystem + Send> {
     #[cfg(windows)]
     {
@@ -177,7 +157,7 @@ fn pty_read_error_is_eof(error: &std::io::Error) -> bool {
 /// Spawn a process attached to a PTY, preserving selected inherited file
 /// descriptors across exec on Unix.
 pub async fn spawn_process(
-    program: &str,
+    program: impl AsRef<OsStr>,
     args: &[String],
     cwd: &Path,
     env: &HashMap<String, String>,
@@ -185,52 +165,46 @@ pub async fn spawn_process(
     size: TerminalSize,
     inherited_fds: ChildFds<'_>,
 ) -> Result<SpawnedProcess> {
+    let program = program.as_ref();
     if program.is_empty() {
         anyhow::bail!("missing program for PTY spawn");
     }
 
-    #[cfg(not(unix))]
-    let _ = inherited_fds;
-
-    #[cfg(target_os = "linux")]
-    if crate::spawn_helper::is_available()
-        && inherited_fds.as_slice().is_empty()
-        && Path::new(program).is_absolute()
-        && arg0.is_none()
-        && cwd.is_dir()
-    {
-        // Keep portable-pty's PATH, argv0, and missing-cwd behavior for requests
-        // whose launch settings require its command builder.
-        return spawn_process_preserving_fds(program, args, cwd, env, arg0, size, inherited_fds)
-            .await;
-    }
+    // portable-pty silently substitutes HOME when cwd is missing. Let the OS
+    // enter the requested directory as part of spawning the child.
     #[cfg(unix)]
-    if !inherited_fds.as_slice().is_empty() {
-        return spawn_process_preserving_fds(program, args, cwd, env, arg0, size, inherited_fds)
-            .await;
+    {
+        spawn_process_unix(
+            program,
+            args,
+            cwd,
+            env,
+            arg0.as_deref(),
+            size,
+            inherited_fds,
+        )
+        .await
     }
-
-    spawn_process_portable(program, args, cwd, env, arg0, size).await
+    #[cfg(not(unix))]
+    {
+        let _ = inherited_fds;
+        let program = arg0.as_deref().map(OsStr::new).unwrap_or(program);
+        spawn_process_portable(program, args, cwd, env, size).await
+    }
 }
 
+#[cfg(not(unix))]
 async fn spawn_process_portable(
-    program: &str,
+    program: &OsStr,
     args: &[String],
     cwd: &Path,
     env: &HashMap<String, String>,
-    arg0: &Option<String>,
     size: TerminalSize,
 ) -> Result<SpawnedProcess> {
     let pty_system = platform_native_pty_system();
     let pair = pty_system.openpty(size.into())?;
-    #[cfg(unix)]
-    let io = crate::unix_io::PtyIo::new(
-        pair.master
-            .as_raw_fd()
-            .ok_or_else(|| anyhow::anyhow!("PTY master has no file descriptor"))?,
-    )?;
 
-    let mut command_builder = CommandBuilder::new(arg0.as_ref().unwrap_or(&program.to_string()));
+    let mut command_builder = CommandBuilder::new(program);
     command_builder.cwd(cwd);
     command_builder.env_clear();
     for arg in args {
@@ -241,24 +215,11 @@ async fn spawn_process_portable(
     }
 
     let mut child = pair.slave.spawn_command(command_builder)?;
-    #[cfg(unix)]
-    // portable-pty establishes the spawned PTY child as a new session leader on
-    // Unix, so PID == PGID and we can reuse the pipe backend's process-group
-    // hard-kill semantics for descendants.
-    let process_group_id = child.process_id();
-    #[cfg(not(unix))]
     let killer = child.clone_killer();
 
     let (writer_tx, writer_rx) = mpsc::channel::<Vec<u8>>(128);
     let (stdout_tx, stdout_rx) = mpsc::channel::<Vec<u8>>(128);
     let (_stderr_tx, stderr_rx) = mpsc::channel::<Vec<u8>>(1);
-    #[cfg(unix)]
-    let (reader_handle, writer_handle) = io.spawn(
-        stdout_tx,
-        writer_rx,
-        crate::unix_io::StdinCloseBehavior::SendEof,
-    );
-    #[cfg(not(unix))]
     let (reader_handle, writer_handle) = {
         let mut reader = pair.master.try_clone_reader()?;
         let reader_handle = tokio::task::spawn_blocking(move || {
@@ -323,22 +284,14 @@ async fn spawn_process_portable(
     });
 
     let handles = PtyHandles {
-        _slave: if cfg!(windows) {
-            Some(pair.slave)
-        } else {
-            None
-        },
-        _master: PtyMasterHandle::Resizable(pair.master),
+        #[cfg(windows)]
+        _slave: pair.slave,
+        master: pair.master,
     };
 
     let handle = ProcessHandle::new(
         writer_tx,
-        Box::new(PtyChildTerminator {
-            #[cfg(not(unix))]
-            killer,
-            #[cfg(unix)]
-            process_group_id,
-        }),
+        Box::new(PtyChildTerminator { killer }),
         Some(reader_handle),
         /*stderr_reader*/ None,
         writer_handle,
@@ -359,15 +312,53 @@ async fn spawn_process_portable(
 }
 
 #[cfg(unix)]
-async fn spawn_process_preserving_fds(
-    program: &str,
+fn resolve_pty_program(
+    program: &OsStr,
+    cwd: &Path,
+    env: &HashMap<String, String>,
+) -> Result<PathBuf> {
+    use anyhow::Context;
+    use nix::unistd::AccessFlags;
+    use nix::unistd::access;
+    use std::path::Component;
+
+    let program = Path::new(program);
+    let cwd = std::path::absolute(cwd)?;
+    // portable-pty searches even names containing slashes unless they start with /, ./, or ../.
+    if matches!(program.components().next(), Some(Component::Normal(_))) {
+        let path = env.get("PATH").context("Unable to resolve the PATH")?;
+        std::env::split_paths(path)
+            .map(|dir| cwd.join(dir).join(program))
+            .find(|candidate| !candidate.is_dir() && access(candidate, AccessFlags::X_OK).is_ok())
+            .with_context(|| {
+                format!(
+                    "Unable to find executable {} in PTY PATH",
+                    program.display()
+                )
+            })
+    } else {
+        // The interpreter of a script sees the executable path as $0.
+        Ok(cwd.join(program))
+    }
+}
+
+#[cfg(unix)]
+async fn spawn_process_unix(
+    program: &OsStr,
     args: &[String],
     cwd: &Path,
     env: &HashMap<String, String>,
-    arg0: &Option<String>,
+    arg0: Option<&str>,
     size: TerminalSize,
     descriptors: ChildFds<'_>,
 ) -> Result<SpawnedProcess> {
+    // Preserve the caller's argv[0] when looking up the executable on the child's PATH.
+    let arg0 = arg0.map(OsStr::new).unwrap_or(program);
+    let program = if descriptors.as_slice().is_empty() {
+        resolve_pty_program(program, cwd, env)?
+    } else {
+        PathBuf::from(program)
+    };
     let (master, slave) = open_unix_pty(size)?;
     let io = crate::unix_io::PtyIo::new(master.as_raw_fd())?;
     let uses_portable_status = match descriptors {
@@ -381,7 +372,7 @@ async fn spawn_process_preserving_fds(
         crate::unix_io::StdinCloseBehavior::NoEof
     };
     let default_shell = (uses_portable_status && !env.contains_key("SHELL")).then(|| {
-        let mut builder = CommandBuilder::new(program);
+        let mut builder = CommandBuilder::new(&program);
         builder.env_clear();
         builder.get_shell()
     });
@@ -400,24 +391,12 @@ async fn spawn_process_preserving_fds(
             .descriptor_policy(crate::DescriptorPolicy::Explicit)
             .inherit_fds(inherited_fds)
             .stdin(crate::ChildStdin::File(slave.try_clone()?.into()));
-        if let Some(arg0) = arg0 {
-            command.arg0(arg0);
-        }
+        command.arg0(arg0);
         command.stdout_file = Some(slave.try_clone()?.into());
         command.stderr_file = Some(slave.try_clone()?.into());
         match crate::spawn_helper::spawn(&command, crate::spawn_helper::Setup::Pty).await? {
             Some(child) => child,
-            None if inherited_fds.is_empty() => {
-                // Free the first PTY before allocating its portable replacement.
-                drop(command);
-                drop(io);
-                drop(slave);
-                drop(master);
-                return spawn_process_portable(program, args, cwd, env, arg0, size).await;
-            }
             None => {
-                // Explicit descriptors select the shared fallback on Linux. Keep
-                // terminal setup there when this executable cannot run the helper.
                 unsafe {
                     command.inner.pre_exec(configure_child_terminal);
                 }
@@ -428,9 +407,7 @@ async fn spawn_process_preserving_fds(
     #[cfg(not(target_os = "linux"))]
     let mut child = {
         let mut command = StdCommand::new(program);
-        if let Some(arg0) = arg0 {
-            command.arg0(arg0);
-        }
+        command.arg0(arg0);
         command.current_dir(cwd).env_clear().args(args).envs(env);
         if let Some(shell) = &default_shell {
             command.env("SHELL", shell);
@@ -491,13 +468,7 @@ async fn spawn_process_preserving_fds(
     #[cfg(not(target_os = "linux"))]
     let wait_handle = tokio::task::spawn_blocking(move || on_exit(child.wait()));
 
-    let handles = PtyHandles {
-        _slave: None,
-        _master: PtyMasterHandle::Opaque {
-            raw_fd: master.as_raw_fd(),
-            _handle: Box::new(master),
-        },
-    };
+    let handles = PtyHandles { master };
 
     let handle = ProcessHandle::new(
         writer_tx,

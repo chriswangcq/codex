@@ -1,6 +1,7 @@
 use super::*;
 use crate::session::tests::make_session_and_context_with_rx;
 use crate::session::tests::test_environment_id;
+use codex_mcp::McpServerKey;
 use codex_models_manager::model_info::model_info_from_slug;
 use codex_protocol::approvals::NetworkPolicyAmendment;
 use codex_utils_absolute_path::test_support::PathBufExt;
@@ -157,7 +158,7 @@ async fn non_utf8_cwd_preserves_approval_routing(
         tty: false,
         proposed_execpolicy_amendment: None,
     };
-    let prompt = session.request_user_approval(&action, &context);
+    let prompt = session.request_user_approval(&action, &context, /*command_approval*/ None);
     let approval = session.request_reviewer_approval(&action, &context, prompt);
     tokio::pin!(approval);
     let expected = if reviewer == ApprovalsReviewer::User {
@@ -198,6 +199,7 @@ async fn explicit_mcp_reviewer_override_takes_precedence_over_action_context() {
         id: "mcp-override".to_string(),
         environment_id: test_environment_id(&turn).to_owned(),
         server: "example".to_string(),
+        server_key: McpServerKey::unscoped("example"),
         tool_name: "dangerous".to_string(),
         arguments: None,
         connector_id: None,
@@ -230,7 +232,7 @@ async fn explicit_mcp_reviewer_override_takes_precedence_over_action_context() {
         network_approval_context: None,
     };
 
-    let prompt = session.request_user_approval(&action, &context);
+    let prompt = session.request_user_approval(&action, &context, /*command_approval*/ None);
     tokio::select! {
         resolution = session.request_reviewer_approval(&action, &context, prompt) => {
             panic!("expected a user approval request, got {resolution:?}");

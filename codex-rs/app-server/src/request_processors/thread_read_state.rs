@@ -1,4 +1,4 @@
-//! Read state for durable local threads. Receipt changes use the thread's usual subscribers.
+//! Read state for durable local threads. Receipt changes are broadcast to experimental clients.
 
 use super::*;
 use crate::error_code::method_not_found;
@@ -7,12 +7,17 @@ use codex_app_server_protocol::ThreadReadStateChangedNotification;
 use codex_app_server_protocol::ThreadReadStateOperation;
 use codex_app_server_protocol::ThreadReadStateUpdateParams;
 use codex_app_server_protocol::ThreadReadStateUpdateResponse;
+use codex_app_server_protocol::ThreadSource;
 use codex_app_server_protocol::ThreadUnreadPosition;
 use codex_state::ReadStateOperation;
 use codex_state::ReadStateUpdate;
 
-// These scopes have product notification policy the local server cannot resolve.
-// Do not advertise read state for them until their policy reaches this publisher.
+// Agent-created chats follow ordinary turn visibility. Other features own their notification policy.
+fn eligible_source(source: Option<&ThreadSource>) -> bool {
+    matches!(source, None | Some(ThreadSource::User))
+        || matches!(source, Some(ThreadSource::Feature(name)) if name == "agent_created_thread")
+}
+
 fn eligible(thread: &Thread) -> bool {
     !thread.ephemeral
         && !matches!(
@@ -20,10 +25,7 @@ fn eligible(thread: &Thread) -> bool {
             codex_app_server_protocol::SessionSource::SubAgent(_)
                 | codex_app_server_protocol::SessionSource::Unknown
         )
-        && matches!(
-            thread.thread_source,
-            None | Some(codex_app_server_protocol::ThreadSource::User)
-        )
+        && eligible_source(thread.thread_source.as_ref())
 }
 
 fn to_api(state: codex_state::ThreadReadState) -> ThreadReadState {
@@ -66,15 +68,13 @@ pub(super) async fn snapshots(
 
 pub(super) async fn notify(
     db: &StateDbHandle,
-    manager: &ThreadStateManager,
     outgoing: &Arc<OutgoingMessageSender>,
     id: ThreadId,
 ) {
     match db.thread_read_states(&[id]).await {
         Ok(mut states) => {
             if let Some(state) = states.remove(&id) {
-                let subscribers = manager.subscribed_connection_ids(id).await;
-                ThreadScopedOutgoingMessageSender::new(Arc::clone(outgoing), subscribers, id)
+                outgoing
                     .send_server_notification(ServerNotification::ThreadReadStateChanged(
                         ThreadReadStateChangedNotification {
                             thread_id: id.to_string(),
@@ -104,10 +104,7 @@ pub(super) async fn publish(
                 | codex_protocol::protocol::SessionSource::Internal(_)
                 | codex_protocol::protocol::SessionSource::Unknown
         )
-        || !matches!(
-            config.thread_source,
-            None | Some(codex_protocol::protocol::ThreadSource::User)
-        )
+        || !eligible_source(config.thread_source.map(Into::into).as_ref())
     {
         return None;
     }
@@ -184,7 +181,7 @@ impl ThreadRequestProcessor {
             .map_err(|err| internal_error(format!("read state was not saved: {err}")))?;
         match outcome {
             ReadStateUpdate::Applied(state) => {
-                notify(db, &self.thread_state_manager, &self.outgoing, id).await;
+                notify(db, &self.outgoing, id).await;
                 Ok(Some(
                     ThreadReadStateUpdateResponse {
                         read_state: to_api(state),

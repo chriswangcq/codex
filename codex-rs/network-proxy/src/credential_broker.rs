@@ -1,8 +1,10 @@
 mod configured;
+mod context_text;
 mod destination;
 mod environment;
+mod file;
+mod file_routes;
 mod matching;
-mod provider_config;
 mod providers;
 mod registry;
 mod replacement;
@@ -26,6 +28,8 @@ use std::sync::Arc;
 use std::sync::RwLock;
 use url::Url;
 
+pub use codex_network_policy_types::CredentialAuthMethod;
+pub use codex_network_policy_types::CredentialProviderConfig;
 pub use environment::CredentialBrokerContext;
 pub use environment::CredentialBrokerEnvironment;
 pub use environment::brokered_credential_binding_env_keys;
@@ -37,8 +41,17 @@ pub use environment::credential_broker_provider_context_env_keys;
 pub use environment::credential_broker_provider_sources_allowed;
 pub use environment::is_credential_broker_provider_env_key;
 pub(crate) use environment::marked_credential_dummy_env_keys;
-pub use provider_config::CredentialAuthMethod;
-pub use provider_config::CredentialProviderConfig;
+pub use file::CredentialFileExtraction;
+pub(crate) use file_routes::ExecutionFileCredentials;
+
+/// Validate a complete provider definition using the broker's compilation rules.
+pub fn validate_credential_provider(
+    id: &str,
+    config: &CredentialProviderConfig,
+) -> anyhow::Result<()> {
+    configured::ConfiguredCredentialProvider::compile(id, config)?;
+    Ok(())
+}
 
 pub const CREDENTIAL_BROKER_ACTIVE_ENV_KEY: &str = "CODEX_NETWORK_PROXY_CREDENTIAL_BROKER_ACTIVE";
 pub(crate) const BROKERED_CREDENTIALS_ENV_KEY: &str = "CODEX_NETWORK_PROXY_BROKERED_CREDENTIALS";
@@ -54,6 +67,71 @@ pub enum CredentialMaskingFailureMode {
     Deny,
     /// Reject the command environment.
     Error,
+}
+
+/// How the proxy handles brokered credentials while an executor shell starts.
+#[derive(Clone, Copy)]
+pub enum ShellStartupCredentials {
+    ProtectedSnapshot,
+    MaskedCommand,
+    UnmaskedCommand,
+}
+
+impl ShellStartupCredentials {
+    /// Only this exact login invocation can be replayed from a protected snapshot.
+    pub fn supports_snapshot(
+        argv: &[String],
+        arg0: Option<&str>,
+        shell_name: &str,
+        shell_path: &str,
+    ) -> bool {
+        cfg!(any(target_os = "linux", target_os = "macos"))
+            && arg0.is_none()
+            && shell_name == "zsh"
+            && matches!(argv, [program, flag, _] if program == shell_path && flag == "-lc"
+                && std::path::Path::new(program).file_name().is_some_and(|name| name == "zsh"))
+    }
+
+    /// Classify the original shell environment before proxy preparation rewrites it.
+    pub fn for_command(
+        argv: &[String],
+        arg0: Option<&str>,
+        snapshot_shell: Option<(&str, &str)>,
+        env: &HashMap<String, String>,
+    ) -> Self {
+        if let Some((name, path)) = snapshot_shell {
+            if Self::supports_snapshot(argv, arg0, name, path) {
+                return Self::ProtectedSnapshot;
+            }
+        } else if cfg!(any(target_os = "linux", target_os = "macos"))
+            && arg0.is_none()
+            && matches!(argv, [program, flag, _] if std::path::Path::new(program).file_name().is_some_and(|name| name == "bash") && flag == "-c")
+            && !["BASH_ENV", "ENV", "SSH_CLIENT", "SSH2_CLIENT"]
+                .iter()
+                .any(|key| env.contains_key(*key))
+        {
+            return Self::MaskedCommand;
+        }
+        Self::UnmaskedCommand
+    }
+
+    /// Apply the startup decision to this child only. Earlier commands retain their bindings.
+    pub fn apply(
+        self,
+        proxy: &crate::NetworkProxy,
+        env: &mut HashMap<String, String>,
+    ) -> anyhow::Result<()> {
+        match self {
+            Self::MaskedCommand => {
+                proxy.handle_unmasked_credentials(env, CredentialMaskingFailureMode::Warn)
+            }
+            // Both start with real credentials. Protected snapshots mask the captured state afterward.
+            Self::ProtectedSnapshot | Self::UnmaskedCommand => {
+                proxy.restore_and_disable_brokered_credentials(env, &mut []);
+                Ok(())
+            }
+        }
+    }
 }
 
 #[derive(Clone)]
@@ -281,6 +359,8 @@ fn env_contains_credential_value(env: &HashMap<String, String>, credential: &str
             && !crate::is_managed_proxy_env_var(key, value)
     })
 }
+
+const REDACTED: &str = "[redacted]";
 
 impl CredentialBroker {
     pub(crate) fn new(enabled: bool) -> Self {
@@ -1131,6 +1211,45 @@ impl CredentialBroker {
         matching::virtualize_text(&state, text, env)
     }
 
+    pub(crate) fn mask_context_text<'a>(
+        &self,
+        text: &'a str,
+        environment_id: Option<&str>,
+    ) -> Option<std::borrow::Cow<'a, str>> {
+        context_text::mask(&self.read_state(), text, environment_id)
+    }
+
+    pub(crate) fn redact_context_blocks(
+        &self,
+        blocks: &[&str],
+        environment_id: Option<&str>,
+    ) -> Option<Vec<String>> {
+        context_text::redact_blocks(&self.read_state(), blocks, environment_id)
+    }
+
+    pub(crate) fn context_text_replacement(
+        &self,
+        text: Option<&str>,
+        environment_id: Option<&str>,
+    ) -> Option<String> {
+        let state = self.read_state();
+        if state.enabled
+            && let Some(text) = text
+            && let Some(checked) = context_text::mask_field(
+                &state,
+                text,
+                environment_id,
+                context_text::Substitution::RedactUnmatched,
+            )
+        {
+            return match checked {
+                std::borrow::Cow::Borrowed(_) => None,
+                std::borrow::Cow::Owned(text) => Some(text),
+            };
+        }
+        Some(state.safe_redaction_marker().to_owned())
+    }
+
     pub(crate) fn handle_unmasked_credentials(
         &self,
         env: &mut HashMap<String, String>,
@@ -1501,6 +1620,28 @@ fn brokerable_credential_value<'a>(
 }
 
 impl CredentialBrokerState {
+    fn safe_redaction_marker(&self) -> &'static str {
+        let marker = REDACTED;
+        // A configured provider can issue the marker itself as a usable alias.
+        // Check every scope and provider, even before the first credential is registered.
+        let in_marker = |value: &str| !value.is_empty() && marker.contains(value);
+        let mut budget = context_text::SCAN_BUDGET_BYTES;
+        let collides = self
+            .credential_owners
+            .iter()
+            .any(|owner| in_marker(&owner.real_value))
+            || self
+                .credentials
+                .iter()
+                .any(|record| in_marker(&record.real_value) || in_marker(&record.dummy_value))
+            || self.configured_providers.iter().any(|provider| {
+                provider
+                    .check_context_matches(marker, &mut budget, |_| false)
+                    .is_none()
+            });
+        if collides { "" } else { marker }
+    }
+
     fn restore_child_env(
         &self,
         env: &mut HashMap<String, String>,

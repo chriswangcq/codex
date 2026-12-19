@@ -67,7 +67,7 @@ impl SkillCatalogState {
 }
 
 /// Keeps cloud metadata within one published auth scope and Apps availability state.
-/// Warning-free discovery is reused until the Apps resource generation changes.
+/// Accepted discovery, including partial catalogs, is reused until auth or resources change.
 /// A published refresh replaces the Arc so late reads cannot populate its successor.
 pub(crate) struct CloudSkillGeneration {
     pub(crate) auth_cache_key: Option<McpResourceClientAuthKey>,
@@ -103,6 +103,7 @@ impl std::fmt::Debug for CloudSkillGeneration {
 /// Reuses the projection of unchanged successful V2 inventories, before plugin policy.
 #[derive(Clone, Debug)]
 pub(crate) struct CachedExecutorV2Catalog {
+    pub(crate) include_plugin_descriptions: bool,
     pub(crate) snapshots: Vec<codex_exec_server::ExecutorCapabilityDiscoveryV2Snapshot>,
     pub(crate) catalog: SkillCatalog,
 }
@@ -123,7 +124,7 @@ impl CachedExecutorV2Catalog {
 
 #[derive(Clone, Debug)]
 pub(crate) struct ExecutorCatalogCacheKey {
-    pub(crate) turn_id: String,
+    pub(crate) turn_id: Option<String>,
     pub(crate) roots: Vec<(SelectedCapabilityRoot, EnvironmentAccessKey)>,
     pub(crate) include_bundled_skills: bool,
 }
@@ -152,6 +153,7 @@ pub(crate) struct CachedExecutorCatalog {
 /// Keeps the latest result; only successful results for unchanged inputs can be reused.
 #[derive(Clone, Debug)]
 pub(crate) struct CachedExecutorDiscoveryCatalog {
+    pub(crate) include_plugin_descriptions: bool,
     pub(crate) discovery: ExecutorCapabilityDiscoverySnapshot,
     pub(crate) include_bundled_skills: bool,
     pub(crate) catalog: SkillCatalog,
